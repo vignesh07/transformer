@@ -71,27 +71,18 @@ Built with `blood build --opt 3 --lto thin` (zero FFI, pure CPU NEON SIMD).
 
 Zero pretrained weights — both compressor and decompressor start from the same deterministic random seed and train online byte-by-byte as they read the file. Every run verified bit-exact (`SHA-256` + byte-by-byte equality).
 
-#### Blood `std.sig` (522,758 bytes — ships with every Blood toolchain)
+| File | Domain | Raw Size | `gzip -9` | `zstd -19` | `xz -9` | `bzip2 -9` | **`transformer --fast`** | **`transformer --default`** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| [`tinyshakespeare.txt`](https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt) | English literature | 1,115,394 B | 433,904 B | 368,316 B | 364,060 B | 328,477 B | **305,191 B** (2.189 bpb, 31.5s) | **304,712 B** (2.186 bpb, 46.6s) |
+| [`enwik8`](https://mattmahoney.net/dc/enwik8.zip) (first 1 MB) | Wikipedia XML | 1,048,576 B | 371,092 B | 312,705 B | 302,772 B | 294,143 B | **282,589 B** (2.156 bpb, 29.7s) | **281,160 B** (2.145 bpb, 45.3s) |
+| Blood `std.sig` | Blood stdlib sigs | 522,758 B | 92,802 B | 79,635 B | 77,056 B | 75,395 B | **69,965 B** (1.071 bpb, 15.8s) | **69,851 B** (1.069 bpb, 22.6s) |
+| Blood `pkg.sig` (512 KB) | Blood package sigs | 524,288 B | 103,872 B | 92,689 B | 90,456 B | 89,693 B | **83,311 B** (1.271 bpb, 15.9s) | **83,154 B** (1.269 bpb, 22.7s) |
+| [`quickjs.c`](https://github.com/bellard/quickjs) (first 1 MB) | C source code | 1,048,576 B | 183,187 B | 145,230 B | 142,744 B | **132,477 B** | 138,995 B (1.060 bpb, 29.5s) | 138,365 B (1.056 bpb, 43.5s) |
+| [`models.dev`](https://models.dev/api.json) (512 KB) | Structured JSON | 524,288 B | 55,725 B | 35,013 B | 35,264 B | **30,789 B** | 40,742 B (0.622 bpb, 16.0s) | 40,802 B (0.623 bpb, 23.0s) |
 
-| Compressor | Compressed Size | Ratio | Bits / Byte | Speed (comp / decomp) |
-|---|---:|---:|---:|---|
-| `gzip -9` | 92,802 B | 17.75% | 1.420 bpb | — |
-| `zstd -19` | 79,635 B | 15.23% | 1.219 bpb | — |
-| `xz -9` | 77,056 B | 14.74% | 1.179 bpb | — |
-| `bzip2 -9` | 75,395 B | 14.42% | 1.154 bpb | — |
-| **`transformer --fast`** (2L, d=96) | **69,965 B** | **13.38%** | **1.071 bpb** | 32.3 / 32.1 KB/s (15.8s) |
-| **`transformer --default`** (2L, d=128) | **69,851 B** | **13.36%** | **1.069 bpb** | 22.6 / 22.5 KB/s (22.6s) |
-
-#### Blood `pkg.sig` (first 524,288 bytes)
-
-| Compressor | Compressed Size | Ratio | Bits / Byte | Speed (comp / decomp) |
-|---|---:|---:|---:|---|
-| `gzip -9` | 103,872 B | 19.81% | 1.585 bpb | — |
-| `zstd -19` | 92,689 B | 17.68% | 1.414 bpb | — |
-| `xz -9` | 90,456 B | 17.25% | 1.380 bpb | — |
-| `bzip2 -9` | 89,693 B | 17.11% | 1.369 bpb | — |
-| **`transformer --fast`** (2L, d=96) | **83,311 B** | **15.89%** | **1.271 bpb** | 32.1 / 32.2 KB/s (15.9s) |
-| **`transformer --default`** (2L, d=128) | **83,154 B** | **15.86%** | **1.269 bpb** | 22.5 / 22.5 KB/s (22.7s) |
+- **Where it wins:** Natural language (`tinyshakespeare`: **-29.8% vs `gzip -9`**, **-17.3% vs `zstd -19`**, **-16.3% vs `xz -9`**, **-7.2% vs `bzip2 -9`**), Wikipedia XML (`enwik8` 1 MB: beats all four), Blood stdlib/package signatures (beats all four), and 1 MB C code (`quickjs.c`: beats `gzip -9`, `zstd -19`, and `xz -9`).
+- **Where classical LZ/BWT still wins:** Files with huge verbatim repeated schema blocks (`models.dev` JSON) or very short files (<200 KB) where cold-start warmup outweighs neural prediction.
+- **Throughput:** ~32–35 KB/s (`--fast`, 2L d=96) and ~22.5–23.6 KB/s (`--default`, 2L d=128) symmetrically for both compression and decompression on CPU.
 
 ### 3. Single-Epoch Scratch Training & Generation (`std.sig`, 15.8s on CPU)
 
