@@ -1,5 +1,406 @@
 namespace transformer
 
-pub fn main() -> u8 {
+fn fmt_f64(x: f64, dec: u8) -> str {
+    let s: str = ""
+    std.text.push_f64(mut s, x, dec)
+    s
+}
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    let ok = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Stdio.eprintln("warning: stdout write failed") }
+}
+
+fn parse_preset(s: str) -> Option<u8> {
+    if s == "--fast" || s == "fast" {
+        .Some(transformer.codec.PRESET_FAST)
+    } else if s == "--default" || s == "default" {
+        .Some(transformer.codec.PRESET_DEFAULT)
+    } else if s == "--ultra" || s == "ultra" {
+        .Some(transformer.codec.PRESET_ULTRA)
+    } else if s == "--tiny" || s == "tiny" {
+        .Some(transformer.codec.PRESET_TINY)
+    } else {
+        .None
+    }
+}
+
+fn preset_name(p: u8) -> str {
+    if p == transformer.codec.PRESET_FAST { "fast" }
+    else if p == transformer.codec.PRESET_DEFAULT { "default" }
+    else if p == transformer.codec.PRESET_ULTRA { "ultra" }
+    else { "tiny" }
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    write_line("transformer — Zero-unsafe Byte-Level Transformer & Online Neural Compressor in Blood\n\n")
+    write_line("Usage:\n")
+    write_line("  transformer train <file> [--fast|--default|--ultra] [--epochs N] [--gen N] [--prompt STR]\n")
+    write_line("  transformer compress [--fast|--default|--ultra] <input> <output.blz> [--deterministic]\n")
+    write_line("  transformer decompress <input.blz> <output> [--deterministic]\n")
+    write_line("  transformer bench [--fast|--default|--ultra] <input> [--deterministic]\n")
+    write_line("  transformer bench-gemm\n")
+}
+
+fn codec_err_str(e: transformer.codec.CodecError) -> str {
+    match e {
+        .BadMagic => "bad magic (not a BLZ1 archive)",
+        .BadPreset => "unsupported preset id",
+        .BadHeader => "corrupt or truncated BLZ1 header",
+        .ChecksumMismatch => "SHA-256 integrity check failed",
+    }
+}
+
+fn run_gemm_bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let m: u64 = 128u64
+    let k: u64 = 256u64
+    let n: u64 = 256u64
+    let rng = std.rand.seeded(42u64)
+    let a = std.Vec.with_capacity<f32>(m * k)
+    let b = std.Vec.with_capacity<f32>(k * n)
+    for _ in 0u64..(m * k) { a.push(rng.normal_f32() * 0.1f32) }
+    for _ in 0u64..(k * n) { b.push(rng.normal_f32() * 0.1f32) }
+    let c1 = std.Vec.filled<f32>(m * n, 0.0f32)
+    let c2 = std.Vec.filled<f32>(m * n, 0.0f32)
+
+    let iters: u64 = 200u64
+    let flops: f64 = 2.0 * m.to_f64() * k.to_f64() * n.to_f64() * iters.to_f64()
+
+    let t0 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        transformer.math.gemm_nn_rows(a.view_of(), b.view_of(), mut c1.view_of_mut(), 0u64, m, k, n, false)
+    }
+    let dt1 = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let gf1 = flops / dt1 / 1.0e9
+
+    let width = std.tasks.Tasks.width()
+    let t1 = std.perf.now_ns()
+    for _ in 0u64..iters {
+        transformer.math.gemm_nn_par(a.view_of(), b.view_of(), mut c2.view_of_mut(), m, k, n, false)
+    }
+    let dt2 = (std.perf.now_ns() - t1).to_f64() / 1.0e9
+    let gf2 = flops / dt2 / 1.0e9
+
+    let exact = true
+    for idx in 0u64..(m * n) {
+        if std.f32.to_bits(c1[idx]) != std.f32.to_bits(c2[idx]) { exact = false }
+    }
+    write_line("GEMM M=${m} K=${k} N=${n} | 1-core: ${fmt_f64(gf1, 2u8)} GFLOPS | parallel(${width}): ${fmt_f64(gf2, 2u8)} GFLOPS | bit-exact=${exact}\n")
+    if exact { 0u8 } else { 2u8 }
+}
+
+fn run_train(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let preset = transformer.codec.PRESET_FAST
+    let epochs: u64 = 1u64
+    let gen_bytes: u64 = 240u64
+    let prompt: str = ""
+    let in_path: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if parse_preset(a) is .Some(p) {
+            preset = p
+        } else if a == "--epochs" && i + 1u64 < args.len() {
+            i = i + 1u64
+            epochs = try { std.num.parse_u64(args[i])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
+        } else if a == "--gen" && i + 1u64 < args.len() {
+            i = i + 1u64
+            gen_bytes = try { std.num.parse_u64(args[i])? } catch { std.Malformed { .. } | std.Overflow { .. } => 240u64 }
+        } else if a == "--prompt" && i + 1u64 < args.len() {
+            i = i + 1u64
+            prompt = args[i].clone()
+        } else if a != "--deterministic" {
+            in_path = a.clone()
+        }
+        i = i + 1u64
+    }
+
+    if in_path.is_empty() {
+        print_usage()
+        return 1u8
+    }
+
+    let data = try { std.sys.Fs.read(in_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to read training file")
+            return 1u8
+        }
+    }
+    if data.len() < 64u64 {
+        std.sys.Stdio.eprintln("error: training file must be at least 64 bytes")
+        return 1u8
+    }
+
+    let n_streams: u64 = if data.len() >= 16384u64 { 4u64 } else { 1u64 }
+    let seg_len: u64 = 32u64
+    let cfg = try { transformer.codec.preset_config(preset, n_streams, seg_len)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+            return 1u8
+        }
+    }
+    let model = transformer.model.Transformer.new(move cfg)
+    write_line("Training Transformer [${preset_name(preset)}] dense_params=${model.dense_param_count()} total_params=${model.param_count()} on ${data.len()} bytes (${epochs} epochs)...\n")
+
+    let base = data.len() / n_streams
+    let cur_tokens = std.Vec.filled<u16>(n_streams, transformer.model.BOS_TOK)
+    let step_probs = std.Vec.filled<f32>(n_streams * 256u64, 0.0f32)
+    let seg_targets = std.Vec.filled<u8>(seg_len * n_streams, 0u8)
+
+    let t0 = std.perf.now_ns()
+    let ep: u64 = 0u64
+    while ep < epochs {
+        model.reset_cache()
+        let s0: u64 = 0u64
+        while s0 < n_streams { cur_tokens[s0] = transformer.model.BOS_TOK; s0 = s0 + 1u64 }
+
+        let ep_loss: f64 = 0.0
+        let ep_steps: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos + seg_len <= base {
+            let t: u64 = 0u64
+            while t < seg_len {
+                model.forward_step(t, cur_tokens.view_of(), mut step_probs.view_of_mut())
+                let s: u64 = 0u64
+                while s < n_streams {
+                    let b = data[s * base + pos + t]
+                    seg_targets[t * n_streams + s] = b
+                    cur_tokens[s] = b.to_u16()
+                    s = s + 1u64
+                }
+                t = t + 1u64
+            }
+            let loss = model.backward_and_step(seg_targets.view_of(), seg_len)
+            ep_loss = ep_loss + loss.to_f64()
+            ep_steps = ep_steps + 1u64
+            pos = pos + seg_len
+        }
+        let avg_nats = if ep_steps > 0u64 { ep_loss / ep_steps.to_f64() } else { 0.0 }
+        let avg_bpb = avg_nats / 0.6931471805599453
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        write_line("  epoch ${ep + 1u64}/${epochs} | steps=${model.step_count} | avg_loss=${fmt_f64(avg_nats, 3u8)} nats (${fmt_f64(avg_bpb, 3u8)} bpb) | elapsed=${fmt_f64(dt, 2u8)}s\n")
+        ep = ep + 1u64
+    }
+
+    if gen_bytes > 0u64 {
+        let prompt_bytes = if prompt.is_empty() {
+            let take = if data.len() < 32u64 { data.len() } else { 32u64 }
+            let pv = std.Vec.with_capacity<u8>(take)
+            let k: u64 = 0u64
+            while k < take { pv.push(data[k]); k = k + 1u64 }
+            move pv
+        } else {
+            std.bytes.of_str(prompt)
+        }
+        let sampled = model.generate_bytes(prompt_bytes.view_of(), gen_bytes, 0.7f32, 42u64)
+        let text = std.text.from_utf8_lossy(sampled.view_of())
+        write_line("\n--- Sampled Output (${gen_bytes} bytes, temp=0.7) ---\n${text}\n------------------------------------\n")
+    }
     0u8
+}
+
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 1u64 {
+        print_usage()
+        return 1u8
+    }
+    let cmd = args[0u64]
+
+    if cmd == "bench-gemm" {
+        return run_gemm_bench()
+    }
+
+    if cmd == "train" {
+        return run_train(args)
+    }
+
+    if cmd == "compress" || cmd == "c" {
+        let preset = transformer.codec.PRESET_DEFAULT
+        let pos_args = std.Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            if parse_preset(args[i]) is .Some(p) {
+                preset = p
+            } else if args[i] != "--deterministic" {
+                pos_args.push(args[i].clone())
+            }
+            i = i + 1u64
+        }
+        if pos_args.len() != 2u64 {
+            print_usage()
+            return 1u8
+        }
+        let in_path = pos_args[0u64].clone()
+        let out_path = pos_args[1u64].clone()
+
+        let data = try { std.sys.Fs.read(in_path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read input file")
+                return 1u8
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let compressed = try { transformer.codec.compress_bytes(data.view_of(), preset)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+                return 1u8
+            }
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        let orig_n = data.len()
+        let comp_n = compressed.len()
+
+        let ok_w = try { std.sys.Fs.write(out_path, compressed)?; true } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write output file")
+                false
+            }
+        }
+        if !ok_w { return 1u8 }
+
+        let bpb = if orig_n > 0u64 { (comp_n.to_f64() * 8.0) / orig_n.to_f64() } else { 0.0 }
+        let ratio = if orig_n > 0u64 { (comp_n.to_f64() * 100.0) / orig_n.to_f64() } else { 0.0 }
+        let kbps = if dt > 0.0 { (orig_n.to_f64() / 1024.0) / dt } else { 0.0 }
+        write_line("transformer compress [${preset_name(preset)}]: ${orig_n} B -> ${comp_n} B (${fmt_f64(ratio, 2u8)}%, ${fmt_f64(bpb, 3u8)} bpb) in ${fmt_f64(dt, 2u8)}s (${fmt_f64(kbps, 1u8)} KB/s)\n")
+        return 0u8
+    }
+
+    if cmd == "decompress" || cmd == "d" {
+        let pos_args = std.Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] != "--deterministic" {
+                pos_args.push(args[i].clone())
+            }
+            i = i + 1u64
+        }
+        if pos_args.len() != 2u64 {
+            print_usage()
+            return 1u8
+        }
+        let in_path = pos_args[0u64].clone()
+        let out_path = pos_args[1u64].clone()
+        let blob = try { std.sys.Fs.read(in_path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read archive")
+                return 1u8
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let raw = try { transformer.codec.decompress_bytes(blob.view_of())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+                return 1u8
+            }
+        }
+        let dt = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        let raw_n = raw.len()
+        let ok_w = try { std.sys.Fs.write(out_path, raw)?; true } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write output file")
+                false
+            }
+        }
+        if !ok_w { return 1u8 }
+        let kbps = if dt > 0.0 { (raw_n.to_f64() / 1024.0) / dt } else { 0.0 }
+        write_line("transformer decompressed ${blob.len()} B -> ${raw_n} B (SHA-256 verified) in ${fmt_f64(dt, 2u8)}s (${fmt_f64(kbps, 1u8)} KB/s)\n")
+        return 0u8
+    }
+
+    if cmd == "bench" || cmd == "b" {
+        let preset = transformer.codec.PRESET_DEFAULT
+        let in_path: str = ""
+        let i: u64 = 1u64
+        while i < args.len() {
+            if parse_preset(args[i]) is .Some(p) {
+                preset = p
+            } else if args[i] != "--deterministic" {
+                in_path = args[i].clone()
+            }
+            i = i + 1u64
+        }
+        if in_path.is_empty() {
+            print_usage()
+            return 1u8
+        }
+        let data = try { std.sys.Fs.read(in_path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to read input file")
+                return 1u8
+            }
+        }
+        let geom = transformer.codec.choose_geometry(data.len(), preset)
+        let cfg_res = try { transformer.codec.preset_config(preset, geom.0, geom.1)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+                return 1u8
+            }
+        }
+        let probe_m = transformer.model.Transformer.new(move cfg_res)
+        let dense_p = probe_m.dense_param_count()
+        let total_p = probe_m.param_count()
+
+        let t0 = std.perf.now_ns()
+        let compressed = try { transformer.codec.compress_bytes(data.view_of(), preset)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+                return 1u8
+            }
+        }
+        let dt_c = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+
+        let t1 = std.perf.now_ns()
+        let restored = try { transformer.codec.decompress_bytes(compressed.view_of())? } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${codec_err_str(e)}")
+                return 1u8
+            }
+        }
+        let dt_d = (std.perf.now_ns() - t1).to_f64() / 1.0e9
+
+        let exact = restored.len() == data.len()
+        if exact {
+            let k: u64 = 0u64
+            while k < data.len() {
+                if restored[k] != data[k] { exact = false; break }
+                k = k + 1u64
+            }
+        }
+
+        let orig_n = data.len()
+        let comp_n = compressed.len()
+        let bpb = if orig_n > 0u64 { (comp_n.to_f64() * 8.0) / orig_n.to_f64() } else { 0.0 }
+        let ratio = if orig_n > 0u64 { (comp_n.to_f64() * 100.0) / orig_n.to_f64() } else { 0.0 }
+        let kbps_c = if dt_c > 0.0 { (orig_n.to_f64() / 1024.0) / dt_c } else { 0.0 }
+        let kbps_d = if dt_d > 0.0 { (orig_n.to_f64() / 1024.0) / dt_d } else { 0.0 }
+
+        write_line("preset=${preset_name(preset)} dense=${dense_p} total=${total_p} S=${geom.0} T=${geom.1} | ${orig_n} B -> ${comp_n} B (${fmt_f64(ratio, 2u8)}%, ${fmt_f64(bpb, 3u8)} bpb) | comp=${fmt_f64(dt_c, 2u8)}s (${fmt_f64(kbps_c, 1u8)} KB/s) decomp=${fmt_f64(dt_d, 2u8)}s (${fmt_f64(kbps_d, 1u8)} KB/s) | exact=${exact}\n")
+        return if exact { 0u8 } else { 2u8 }
+    }
+
+    print_usage()
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let det = false
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--deterministic" { det = true }
+            i = i + 1u64
+        }
+        if det {
+            provide { std.tasks.Tasks.Deterministic } {
+                run_cli()
+            }
+        } else {
+            provide { std.tasks.PoolTasks } {
+                run_cli()
+            }
+        }
+    }
 }
