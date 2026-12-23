@@ -1,0 +1,391 @@
+namespace transformer.codec
+
+// .blz (BLZ1) Online Neural Lossless Compressor & Decompressor.
+//
+// Archive layout (48-byte header + arithmetic-coded bitstream):
+//   [0..4]   magic "BLZ1"
+//   [4]      preset_id (0=fast, 1=default, 2=ultra, 3=tiny)
+//   [5]      n_streams (1..64)
+//   [6]      seg_len   (1..64)
+//   [7]      flags     (0)
+//   [8..16]  orig_len  (u64 LE)
+//   [16..48] sha256    ([u8; 32] of original uncompressed bytes)
+//   [48..]   arithmetic-coded payload
+
+pub const HEADER_LEN: u64 = 48u64
+
+pub const PRESET_FAST: u8 = 0u8
+pub const PRESET_DEFAULT: u8 = 1u8
+pub const PRESET_ULTRA: u8 = 2u8
+pub const PRESET_TINY: u8 = 3u8
+
+@derive(Copy)
+pub enum CodecError {
+    BadMagic,
+    BadPreset,
+    BadHeader,
+    ChecksumMismatch,
+}
+
+// Empirically tuned online AdamW (beta1 = 0.0 avoids stale momentum overshoot on non-stationary streams,
+// and seg_len = 32 gives W_k/W_v full-line BPTT gradients across Transformer-XL sliding KV caches).
+pub fn preset_config(preset: u8, n_streams: u64, seg_len: u64) -> transformer.model.ModelConfig fails { CodecError } {
+    if preset == PRESET_FAST {
+        transformer.model.ModelConfig {
+            d_model: 96u64,
+            n_heads: 4u64,
+            d_ff: 192u64,
+            n_layers: 2u64,
+            mem_len: 96u64,
+            seg_len: seg_len,
+            n_streams: n_streams,
+            lr_peak: 2.5e-3f32,
+            lr_min: 5.0e-4f32,
+            warmup_steps: 20u64,
+            decay_steps: 2000u64,
+            beta1: 0.0f32,
+            beta2: 0.99f32,
+            eps: 1.0e-8f32,
+            wd: 0.005f32,
+            grad_clip: 1.0f32,
+            seed: 0xB100D_219u64,
+        }
+    } else if preset == PRESET_DEFAULT {
+        transformer.model.ModelConfig {
+            d_model: 128u64,
+            n_heads: 4u64,
+            d_ff: 256u64,
+            n_layers: 2u64,
+            mem_len: 128u64,
+            seg_len: seg_len,
+            n_streams: n_streams,
+            lr_peak: 2.2e-3f32,
+            lr_min: 4.5e-4f32,
+            warmup_steps: 25u64,
+            decay_steps: 2500u64,
+            beta1: 0.0f32,
+            beta2: 0.99f32,
+            eps: 1.0e-8f32,
+            wd: 0.005f32,
+            grad_clip: 1.0f32,
+            seed: 0xB100D_219u64,
+        }
+    } else if preset == PRESET_ULTRA {
+        transformer.model.ModelConfig {
+            d_model: 160u64,
+            n_heads: 5u64,
+            d_ff: 320u64,
+            n_layers: 3u64,
+            mem_len: 160u64,
+            seg_len: seg_len,
+            n_streams: n_streams,
+            lr_peak: 1.8e-3f32,
+            lr_min: 4.0e-4f32,
+            warmup_steps: 30u64,
+            decay_steps: 3500u64,
+            beta1: 0.0f32,
+            beta2: 0.99f32,
+            eps: 1.0e-8f32,
+            wd: 0.005f32,
+            grad_clip: 1.0f32,
+            seed: 0xB100D_219u64,
+        }
+    } else if preset == PRESET_TINY {
+        transformer.model.ModelConfig {
+            d_model: 32u64,
+            n_heads: 2u64,
+            d_ff: 64u64,
+            n_layers: 2u64,
+            mem_len: 16u64,
+            seg_len: seg_len,
+            n_streams: n_streams,
+            lr_peak: 4.0e-3f32,
+            lr_min: 8.0e-4f32,
+            warmup_steps: 5u64,
+            decay_steps: 200u64,
+            beta1: 0.0f32,
+            beta2: 0.99f32,
+            eps: 1.0e-8f32,
+            wd: 0.005f32,
+            grad_clip: 1.0f32,
+            seed: 0xB100D_219u64,
+        }
+    } else {
+        fail CodecError.BadPreset
+    }
+}
+
+pub fn choose_geometry(orig_len: u64, preset: u8) -> (u64, u64) {
+    if preset == PRESET_TINY {
+        if orig_len < 64u64 { return (1u64, 4u64) }
+        return (4u64, 8u64)
+    }
+    if orig_len < 4096u64 {
+        (1u64, 16u64)
+    } else if orig_len < 200000u64 {
+        (1u64, 32u64)
+    } else if orig_len < 1000000u64 {
+        (4u64, 32u64)
+    } else {
+        (8u64, 32u64)
+    }
+}
+
+fn stream_offset(orig_len: u64, n_streams: u64, s: u64) -> u64 {
+    let base = orig_len / n_streams
+    let rem = orig_len % n_streams
+    let extra = if s < rem { s } else { rem }
+    s * base + extra
+}
+
+fn stream_len(orig_len: u64, n_streams: u64, s: u64) -> u64 {
+    let base = orig_len / n_streams
+    let rem = orig_len % n_streams
+    base + (if s < rem { 1u64 } else { 0u64 })
+}
+
+pub fn compress_bytes(input: [u8], preset: u8) -> Vec<u8> needs { std.tasks.Tasks } fails { CodecError } {
+    let orig_len = input.len
+    let geom = choose_geometry(orig_len, preset)
+    let n_streams = geom.0
+    let seg_len = geom.1
+    let cfg = preset_config(preset, n_streams, seg_len)?
+
+    let digest = std.crypto.sha256(input)
+
+    let out_buf = std.bytes.Bytes.with_capacity(HEADER_LEN + orig_len / 2u64 + 64u64)
+    out_buf.push_byte(0x42u8) // 'B'
+    out_buf.push_byte(0x4Cu8) // 'L'
+    out_buf.push_byte(0x5Au8) // 'Z'
+    out_buf.push_byte(0x31u8) // '1'
+    out_buf.push_byte(preset)
+    out_buf.push_byte(n_streams.to_u8())
+    out_buf.push_byte(seg_len.to_u8())
+    out_buf.push_byte(0u8)
+    out_buf.push_u64_le(orig_len)
+    let di: u64 = 0u64
+    while di < 32u64 {
+        out_buf.push_byte(digest[di])
+        di = di + 1u64
+    }
+
+    if orig_len == 0u64 {
+        return std.bytes.Bytes.into_vec(move out_buf)
+    }
+
+    let model = transformer.model.Transformer.new(move cfg)
+    let enc = transformer.arith.ArithEncoder.new(orig_len / 2u64 + 64u64)
+
+    let base = orig_len / n_streams
+    let rem = orig_len % n_streams
+    let max_steps = base + (if rem > 0u64 { 1u64 } else { 0u64 })
+
+    let cur_tokens = std.Vec.filled<u16>(n_streams, transformer.model.BOS_TOK)
+    let step_probs = std.Vec.filled<f32>(n_streams * 256u64, 0.0f32)
+    let seg_targets = std.Vec.filled<u8>(seg_len * n_streams, 0u8)
+    let freqs = std.Vec.filled<u32>(256u64, 1u32)
+    let cdf = std.Vec.filled<u32>(257u64, 0u32)
+
+    let offsets = std.Vec.with_capacity<u64>(n_streams)
+    let slens = std.Vec.with_capacity<u64>(n_streams)
+    let si0: u64 = 0u64
+    while si0 < n_streams {
+        offsets.push(stream_offset(orig_len, n_streams, si0))
+        slens.push(stream_len(orig_len, n_streams, si0))
+        si0 = si0 + 1u64
+    }
+
+    let pos: u64 = 0u64
+    while pos < max_steps {
+        let t_steps = if max_steps - pos < seg_len { max_steps - pos } else { seg_len }
+        let full_train_steps: u64 = 0u64
+
+        let t: u64 = 0u64
+        while t < t_steps {
+            let cur_p = pos + t
+            model.forward_step(t, cur_tokens.view_of(), mut step_probs.view_of_mut())
+
+            let all_active = cur_p < base
+            let s: u64 = 0u64
+            while s < n_streams {
+                if cur_p < slens[s] {
+                    let b = input[offsets[s] + cur_p]
+                    let p_slice = step_probs.view_of()[(s * 256u64)..((s + 1u64) * 256u64)]
+                    transformer.arith.probs_to_cdf_scratch(p_slice, mut freqs.view_of_mut(), mut cdf.view_of_mut())
+                    enc.encode(cdf.view_of(), b)
+                    seg_targets[t * n_streams + s] = b
+                    cur_tokens[s] = b.to_u16()
+                } else {
+                    seg_targets[t * n_streams + s] = 0u8
+                    cur_tokens[s] = 0u16
+                }
+                s = s + 1u64
+            }
+            if all_active {
+                full_train_steps = full_train_steps + 1u64
+            }
+            t = t + 1u64
+        }
+
+        if pos + t_steps < max_steps && full_train_steps > 0u64 {
+            let _ = model.backward_and_step(seg_targets.view_of(), full_train_steps)
+        }
+        pos = pos + t_steps
+    }
+
+    let payload = transformer.arith.ArithEncoder.finish(move enc)
+    out_buf.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out_buf)
+}
+
+pub fn decompress_bytes(blob: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { CodecError } {
+    if blob.len < HEADER_LEN {
+        fail CodecError.BadHeader
+    }
+    if blob[0u64] != 0x42u8 || blob[1u64] != 0x4Cu8 || blob[2u64] != 0x5Au8 || blob[3u64] != 0x31u8 {
+        fail CodecError.BadMagic
+    }
+    let preset = blob[4u64]
+    let n_streams = blob[5u64].to_u64()
+    let seg_len = blob[6u64].to_u64()
+    let flags = blob[7u64]
+    if n_streams == 0u64 || n_streams > 64u64 || seg_len == 0u64 || seg_len > 64u64 || flags != 0u8 {
+        fail CodecError.BadHeader
+    }
+    let orig_len = std.bytes.load_u64_le(blob, 8u64)
+    let cfg = preset_config(preset, n_streams, seg_len)?
+
+    if orig_len == 0u64 {
+        let empty = std.Vec.new<u8>()
+        let got_hash = std.crypto.sha256(empty.view_of())
+        let i: u64 = 0u64
+        while i < 32u64 {
+            if got_hash[i] != blob[16u64 + i] { fail CodecError.ChecksumMismatch }
+            i = i + 1u64
+        }
+        return empty
+    }
+
+    let payload = blob[HEADER_LEN..blob.len]
+    let model = transformer.model.Transformer.new(move cfg)
+    let dec = transformer.arith.ArithDecoder.new(payload)
+
+    let out = std.Vec.zeroed_u8(orig_len)
+    let base = orig_len / n_streams
+    let rem = orig_len % n_streams
+    let max_steps = base + (if rem > 0u64 { 1u64 } else { 0u64 })
+
+    let cur_tokens = std.Vec.filled<u16>(n_streams, transformer.model.BOS_TOK)
+    let step_probs = std.Vec.filled<f32>(n_streams * 256u64, 0.0f32)
+    let seg_targets = std.Vec.filled<u8>(seg_len * n_streams, 0u8)
+    let freqs = std.Vec.filled<u32>(256u64, 1u32)
+    let cdf = std.Vec.filled<u32>(257u64, 0u32)
+
+    let offsets = std.Vec.with_capacity<u64>(n_streams)
+    let slens = std.Vec.with_capacity<u64>(n_streams)
+    let si0: u64 = 0u64
+    while si0 < n_streams {
+        offsets.push(stream_offset(orig_len, n_streams, si0))
+        slens.push(stream_len(orig_len, n_streams, si0))
+        si0 = si0 + 1u64
+    }
+
+    let pos: u64 = 0u64
+    while pos < max_steps {
+        let t_steps = if max_steps - pos < seg_len { max_steps - pos } else { seg_len }
+        let full_train_steps: u64 = 0u64
+
+        let t: u64 = 0u64
+        while t < t_steps {
+            let cur_p = pos + t
+            model.forward_step(t, cur_tokens.view_of(), mut step_probs.view_of_mut())
+
+            let all_active = cur_p < base
+            let s: u64 = 0u64
+            while s < n_streams {
+                if cur_p < slens[s] {
+                    let p_slice = step_probs.view_of()[(s * 256u64)..((s + 1u64) * 256u64)]
+                    transformer.arith.probs_to_cdf_scratch(p_slice, mut freqs.view_of_mut(), mut cdf.view_of_mut())
+                    let b = dec.decode(payload, cdf.view_of())
+                    out[offsets[s] + cur_p] = b
+                    seg_targets[t * n_streams + s] = b
+                    cur_tokens[s] = b.to_u16()
+                } else {
+                    seg_targets[t * n_streams + s] = 0u8
+                    cur_tokens[s] = 0u16
+                }
+                s = s + 1u64
+            }
+            if all_active {
+                full_train_steps = full_train_steps + 1u64
+            }
+            t = t + 1u64
+        }
+
+        if pos + t_steps < max_steps && full_train_steps > 0u64 {
+            let _ = model.backward_and_step(seg_targets.view_of(), full_train_steps)
+        }
+        pos = pos + t_steps
+    }
+
+    let got_hash = std.crypto.sha256(out.view_of())
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        if got_hash[hi] != blob[16u64 + hi] {
+            fail CodecError.ChecksumMismatch
+        }
+        hi = hi + 1u64
+    }
+
+    out
+}
+
+test "bit-exact roundtrip across PoolTasks and Tasks.Deterministic" {
+    let sample = std.bytes.Bytes.new()
+    let line = "fn compress(x: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { CodecError } // Blood Transformer!\n"
+    while sample.len() < 1549u64 {
+        sample.push_str(line)
+    }
+    let raw = std.bytes.Bytes.into_vec(move sample)
+    raw.truncate(1549u64)
+
+    let blob_det = std.Vec.new<u8>()
+    let blob_pool = std.Vec.new<u8>()
+
+    provide { std.tasks.Tasks.Deterministic } {
+        blob_det = compress_bytes(raw.view_of(), PRESET_TINY)?
+    }
+    provide { std.tasks.PoolTasks } {
+        blob_pool = compress_bytes(raw.view_of(), PRESET_TINY)?
+    }
+
+    assert blob_det.len() == blob_pool.len()
+    for i in 0u64..blob_det.len() {
+        assert blob_det[i] == blob_pool[i]
+    }
+    assert blob_det.len() < raw.len()
+
+    provide { std.tasks.Tasks.Deterministic } {
+        let dec1 = decompress_bytes(blob_pool.view_of())?
+        assert dec1.len() == raw.len()
+        for i in 0u64..raw.len() { assert dec1[i] == raw[i] }
+    }
+    provide { std.tasks.PoolTasks } {
+        let dec2 = decompress_bytes(blob_det.view_of())?
+        assert dec2.len() == raw.len()
+        for i in 0u64..raw.len() { assert dec2[i] == raw[i] }
+    }
+
+    provide { std.tasks.Tasks.Deterministic } {
+        let empty = std.Vec.new<u8>()
+        let e_c = compress_bytes(empty.view_of(), PRESET_TINY)?
+        let e_d = decompress_bytes(e_c.view_of())?
+        assert e_d.len() == 0u64
+
+        let one: Vec<u8> = [0xABu8]
+        let o_c = compress_bytes(one.view_of(), PRESET_TINY)?
+        let o_d = decompress_bytes(o_c.view_of())?
+        assert o_d.len() == 1u64
+        assert o_d[0u64] == 0xABu8
+    }
+}
