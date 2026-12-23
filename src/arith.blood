@@ -1,0 +1,324 @@
+namespace transformer.arith
+
+// Refinement-typed 32-bit Witten-Neal-Cleary Arithmetic Coder.
+// Uses u64 state registers so range * TOTAL_FREQ <= 2^48 never overflows.
+// Every symbol frequency is proven >= 1 via the ProbFreq refinement type.
+
+pub const FREQ_BITS: u64 = 16u64
+pub const TOTAL_FREQ: u64 = 65536u64
+pub const TOTAL_FREQ_U32: u32 = 65536u32
+pub const STATE_MAX: u64 = 0xFFFF_FFFFu64
+pub const HALF: u64 = 0x8000_0000u64
+pub const QUARTER: u64 = 0x4000_0000u64
+pub const THREE_QUARTERS: u64 = 0xC000_0000u64
+
+pub type ProbFreq = u32 where self >= 1u32 && self <= 65536u32
+
+@inline
+pub fn freq_u32(f: ProbFreq) -> u32 { f }
+
+// Fast in-place probability-to-CDF quantization using caller-owned scratch buffers (zero heap alloc).
+pub fn probs_to_cdf_scratch(probs: [f32], mut freqs: [u32], mut cdf: [u32])
+    requires probs.len == 256u64 && freqs.len == 256u64 && cdf.len == 257u64
+{
+    let scale: f32 = 65280.0f32
+    let sum: u32 = 0u32
+    let best_i: u64 = 0u64
+    let best_p: f32 = -1.0f32
+
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let p = probs[i]
+        let clamped = if std.f32.is_finite(p) && p > 0.0f32 {
+            if p > 1.0f32 { 1.0f32 } else { p }
+        } else {
+            0.0f32
+        }
+        if clamped > best_p {
+            best_p = clamped
+            best_i = i
+        }
+        let add_u = std.f32.floor(clamped * scale).to_u32()
+        let raw_f = 1u32 + add_u
+        let f: ProbFreq = if raw_f >= 1u32 && raw_f <= 65281u32 {
+            raw_f
+        } else if raw_f > 65281u32 {
+            65281u32
+        } else {
+            1u32
+        }
+        let fu: u32 = freq_u32(f)
+        freqs[i] = fu
+        sum = sum + fu
+        i = i + 1u64
+    }
+
+    if sum < TOTAL_FREQ_U32 {
+        freqs[best_i] = freqs[best_i] + (TOTAL_FREQ_U32 - sum)
+    } else if sum > TOTAL_FREQ_U32 {
+        let excess = sum - TOTAL_FREQ_U32
+        let j: u64 = 0u64
+        while j < 256u64 && excess > 0u32 {
+            if freqs[j] > 1u32 {
+                let take = if freqs[j] - 1u32 < excess { freqs[j] - 1u32 } else { excess }
+                freqs[j] = freqs[j] - take
+                excess = excess - take
+            }
+            j = j + 1u64
+        }
+    }
+
+    let acc: u32 = 0u32
+    cdf[0u64] = 0u32
+    let k: u64 = 0u64
+    while k < 256u64 {
+        acc = acc + freqs[k]
+        cdf[k + 1u64] = acc
+        k = k + 1u64
+    }
+}
+
+pub struct ArithEncoder {
+    low: u64 = 0u64,
+    high: u64 = STATE_MAX,
+    pending: u64 = 0u64,
+    cur_byte: u8 = 0u8,
+    bit_count: u8 = 0u8,
+    out: Vec<u8>,
+}
+
+pub fn ArithEncoder.new(cap: u64) -> ArithEncoder {
+    ArithEncoder {
+        low: 0u64,
+        high: STATE_MAX,
+        pending: 0u64,
+        cur_byte: 0u8,
+        bit_count: 0u8,
+        out: std.Vec.with_capacity<u8>(cap),
+    }
+}
+
+fn emit_bit(mut enc: ArithEncoder, bit: u8) {
+    enc.cur_byte = (enc.cur_byte << 1u8) | (bit & 1u8)
+    enc.bit_count = enc.bit_count + 1u8
+    if enc.bit_count == 8u8 {
+        enc.out.push(enc.cur_byte)
+        enc.cur_byte = 0u8
+        enc.bit_count = 0u8
+    }
+}
+
+fn emit_bit_plus_pending(mut enc: ArithEncoder, bit: u8) {
+    emit_bit(mut enc, bit)
+    let opp: u8 = 1u8 - bit
+    let p = enc.pending
+    while p > 0u64 {
+        emit_bit(mut enc, opp)
+        p = p - 1u64
+    }
+    enc.pending = 0u64
+}
+
+pub fn ArithEncoder.encode(mut enc: ArithEncoder, cdf: [u32], sym: u8)
+    requires cdf.len == 257u64
+{
+    let idx = sym.to_u64()
+    let sym_lo = cdf[idx].to_u64()
+    let sym_hi = cdf[idx + 1u64].to_u64()
+    let range = enc.high - enc.low + 1u64
+    enc.high = enc.low + ((range * sym_hi) >> FREQ_BITS) - 1u64
+    enc.low = enc.low + ((range * sym_lo) >> FREQ_BITS)
+
+    loop {
+        if enc.high < HALF {
+            emit_bit_plus_pending(mut enc, 0u8)
+        } else if enc.low >= HALF {
+            emit_bit_plus_pending(mut enc, 1u8)
+            enc.low = enc.low - HALF
+            enc.high = enc.high - HALF
+        } else if enc.low >= QUARTER && enc.high < THREE_QUARTERS {
+            enc.pending = enc.pending + 1u64
+            enc.low = enc.low - QUARTER
+            enc.high = enc.high - QUARTER
+        } else {
+            break
+        }
+        enc.low = enc.low << 1u64
+        enc.high = (enc.high << 1u64) | 1u64
+    }
+}
+
+pub fn ArithEncoder.finish(move enc: ArithEncoder) -> Vec<u8> {
+    enc.pending = enc.pending + 1u64
+    if enc.low < QUARTER {
+        emit_bit_plus_pending(mut enc, 0u8)
+    } else {
+        emit_bit_plus_pending(mut enc, 1u8)
+    }
+    if enc.bit_count > 0u8 {
+        let pad = 8u8 - enc.bit_count
+        enc.cur_byte = enc.cur_byte << pad
+        enc.out.push(enc.cur_byte)
+    }
+    let ArithEncoder { out, .. } = move enc
+    out
+}
+
+@derive(Copy)
+pub struct ArithDecoder {
+    low: u64 = 0u64,
+    high: u64 = STATE_MAX,
+    code: u64 = 0u64,
+    byte_pos: u64 = 0u64,
+    bit_pos: u8 = 8u8,
+    cur_byte: u8 = 0u8,
+}
+
+fn read_bit(mut dec: ArithDecoder, data: [u8]) -> u64 {
+    if dec.bit_pos >= 8u8 {
+        if dec.byte_pos < data.len {
+            dec.cur_byte = data[dec.byte_pos]
+            dec.byte_pos = dec.byte_pos + 1u64
+        } else {
+            dec.cur_byte = 0u8
+        }
+        dec.bit_pos = 0u8
+    }
+    let shift: u8 = 7u8 - dec.bit_pos
+    let bit = ((dec.cur_byte >> shift) & 1u8).to_u64()
+    dec.bit_pos = dec.bit_pos + 1u8
+    bit
+}
+
+pub fn ArithDecoder.new(data: [u8]) -> ArithDecoder {
+    let dec = ArithDecoder {
+        low: 0u64,
+        high: STATE_MAX,
+        code: 0u64,
+        byte_pos: 0u64,
+        bit_pos: 8u8,
+        cur_byte: 0u8,
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        dec.code = (dec.code << 1u64) | read_bit(mut dec, data)
+        i = i + 1u64
+    }
+    dec
+}
+
+pub fn ArithDecoder.decode(mut dec: ArithDecoder, data: [u8], cdf: [u32]) -> u8
+    requires cdf.len == 257u64
+{
+    let range = dec.high - dec.low + 1u64
+    let scaled = (((dec.code - dec.low + 1u64) << FREQ_BITS) - 1u64) / range
+
+    let lo: u64 = 0u64
+    let hi: u64 = 256u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) >> 1u64
+        if cdf[mid].to_u64() <= scaled {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let sym = lo
+    let sym_lo = cdf[sym].to_u64()
+    let sym_hi = cdf[sym + 1u64].to_u64()
+
+    dec.high = dec.low + ((range * sym_hi) >> FREQ_BITS) - 1u64
+    dec.low = dec.low + ((range * sym_lo) >> FREQ_BITS)
+
+    loop {
+        if dec.high < HALF {
+            ()
+        } else if dec.low >= HALF {
+            dec.code = dec.code - HALF
+            dec.low = dec.low - HALF
+            dec.high = dec.high - HALF
+        } else if dec.low >= QUARTER && dec.high < THREE_QUARTERS {
+            dec.code = dec.code - QUARTER
+            dec.low = dec.low - QUARTER
+            dec.high = dec.high - QUARTER
+        } else {
+            break
+        }
+        dec.low = dec.low << 1u64
+        dec.high = (dec.high << 1u64) | 1u64
+        dec.code = (dec.code << 1u64) | read_bit(mut dec, data)
+    }
+
+    sym.to_u8()
+}
+
+test "arith roundtrip skewed dynamic distributions" {
+    let rng = std.rand.seeded(12345u64)
+    let n: u64 = 2000u64
+    let syms = std.Vec.with_capacity<u8>(n)
+    let enc = ArithEncoder.new(n)
+    let probs = std.Vec.filled<f32>(256u64, 0.0f32)
+    let freqs = std.Vec.filled<u32>(256u64, 1u32)
+    let cdf = std.Vec.filled<u32>(257u64, 0u32)
+
+    let rng_enc = std.rand.seeded(999u64)
+    for t in 0u64..n {
+        let hot = rng_enc.below(256u64)
+        let mode = t % 4u64
+        let sum_p: f32 = 0.0f32
+        for i in 0u64..256u64 {
+            let p = if mode == 0u64 {
+                if i == hot { 0.999f32 } else { 0.000001f32 }
+            } else if mode == 1u64 {
+                1.0f32 / 256.0f32
+            } else if mode == 2u64 {
+                if i == hot { 0.5f32 } else if i == (hot + 1u64) % 256u64 { 0.45f32 } else { 0.0001f32 }
+            } else {
+                rng_enc.unit_f32()
+            }
+            probs[i] = p
+            sum_p = sum_p + p
+        }
+        for i in 0u64..256u64 {
+            probs[i] = probs[i] / sum_p
+        }
+        probs_to_cdf_scratch(probs.view_of(), mut freqs.view_of_mut(), mut cdf.view_of_mut())
+        let s = if mode == 0u64 && rng.below(100u64) < 98u64 {
+            hot.to_u8()
+        } else {
+            rng.below(256u64).to_u8()
+        }
+        syms.push(s)
+        enc.encode(cdf.view_of(), s)
+    }
+
+    let compressed = ArithEncoder.finish(move enc)
+
+    let dec = ArithDecoder.new(compressed.view_of())
+    let rng_dec = std.rand.seeded(999u64)
+    for t in 0u64..n {
+        let hot = rng_dec.below(256u64)
+        let mode = t % 4u64
+        let sum_p: f32 = 0.0f32
+        for i in 0u64..256u64 {
+            let p = if mode == 0u64 {
+                if i == hot { 0.999f32 } else { 0.000001f32 }
+            } else if mode == 1u64 {
+                1.0f32 / 256.0f32
+            } else if mode == 2u64 {
+                if i == hot { 0.5f32 } else if i == (hot + 1u64) % 256u64 { 0.45f32 } else { 0.0001f32 }
+            } else {
+                rng_dec.unit_f32()
+            }
+            probs[i] = p
+            sum_p = sum_p + p
+        }
+        for i in 0u64..256u64 {
+            probs[i] = probs[i] / sum_p
+        }
+        probs_to_cdf_scratch(probs.view_of(), mut freqs.view_of_mut(), mut cdf.view_of_mut())
+        let got = dec.decode(compressed.view_of(), cdf.view_of())
+        assert got == syms[t]
+    }
+    assert compressed.len() < n
+}
