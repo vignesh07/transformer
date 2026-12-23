@@ -1,0 +1,6 @@
+# Blood compiler store and build artifacts
+.blood/
+/transformer
+/bloodzip
+*.blz
+.DS_Store

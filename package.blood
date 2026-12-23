@@ -1,0 +1,4 @@
+Package {
+    name: "transformer",
+    entry: "transformer.main",
+}
