@@ -1,0 +1,1525 @@
+namespace transformer.model
+
+// Byte-Level Causal Transformer implemented from scratch in zero-unsafe Blood.
+// Architecture:
+//   - Multi-Order Differentiable N-gram Embeddings (1-gram exact + 2/3/4-gram hashed, sparse AdamW)
+//   - N x Pre-RMSNorm Transformer Block:
+//       * Multi-Head Causal Self-Attention (RoPE + Learned Relative Bias + Transformer-XL KV Cache)
+//       * SwiGLU Feed-Forward Network (W_gate, W_up, W_down)
+//   - Final RMSNorm + Linear LM Head (D -> 256) + Bias -> Softmax
+//
+// Zero dependency on compression modules: use `transformer.math` + `transformer.model`
+// directly as a standalone byte-level Transformer library (train + generate).
+
+pub const VOCAB_IN: u64 = 257u64
+pub const VOCAB_OUT: u64 = 256u64
+pub const BOS_TOK: u16 = 256u16
+
+pub const NGRAM2_SIZE: u64 = 4096u64
+pub const NGRAM3_SIZE: u64 = 8192u64
+pub const NGRAM4_SIZE: u64 = 16384u64
+
+pub struct ModelConfig {
+    pub d_model: u64,
+    pub n_heads: u64,
+    pub d_ff: u64,
+    pub n_layers: u64,
+    pub mem_len: u64,
+    pub seg_len: u64,
+    pub n_streams: u64,
+    pub lr_peak: f32,
+    pub lr_min: f32,
+    pub warmup_steps: u64,
+    pub decay_steps: u64,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    pub wd: f32,
+    pub grad_clip: f32,
+    pub seed: u64,
+}
+
+pub fn ModelConfig.head_dim(cfg: ModelConfig) -> u64 {
+    cfg.d_model / cfg.n_heads
+}
+
+pub fn ModelConfig.total_ctx(cfg: ModelConfig) -> u64 {
+    cfg.mem_len + cfg.seg_len
+}
+
+pub struct Param {
+    pub w: Vec<f32>,
+    pub g: Vec<f32>,
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+// Sparse embedding table with per-row AdamW step counts (zero decay on untouched rows, O(touched) update).
+pub struct SparseTable {
+    pub n_rows: u64,
+    pub dim: u64,
+    pub w: Vec<f32>,
+    pub g: Vec<f32>,
+    pub m: Vec<f32>,
+    pub v: Vec<f32>,
+    pub steps: Vec<u32>,
+}
+
+fn param_zeros(len: u64) -> Param {
+    Param {
+        w: std.Vec.filled<f32>(len, 0.0f32),
+        g: std.Vec.filled<f32>(len, 0.0f32),
+        m: std.Vec.filled<f32>(len, 0.0f32),
+        v: std.Vec.filled<f32>(len, 0.0f32),
+    }
+}
+
+fn param_ones(len: u64) -> Param {
+    Param {
+        w: std.Vec.filled<f32>(len, 1.0f32),
+        g: std.Vec.filled<f32>(len, 0.0f32),
+        m: std.Vec.filled<f32>(len, 0.0f32),
+        v: std.Vec.filled<f32>(len, 0.0f32),
+    }
+}
+
+fn param_normal(len: u64, std_dev: f32, mut rng: std.rand.Rng) -> Param {
+    let w = std.Vec.with_capacity<f32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        w.push(rng.normal_f32() * std_dev)
+        i = i + 1u64
+    }
+    Param {
+        w: move w,
+        g: std.Vec.filled<f32>(len, 0.0f32),
+        m: std.Vec.filled<f32>(len, 0.0f32),
+        v: std.Vec.filled<f32>(len, 0.0f32),
+    }
+}
+
+fn sparse_table_normal(n_rows: u64, dim: u64, std_dev: f32, mut rng: std.rand.Rng) -> SparseTable {
+    let len = n_rows * dim
+    let w = std.Vec.with_capacity<f32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        w.push(rng.normal_f32() * std_dev)
+        i = i + 1u64
+    }
+    SparseTable {
+        n_rows: n_rows,
+        dim: dim,
+        w: move w,
+        g: std.Vec.filled<f32>(len, 0.0f32),
+        m: std.Vec.filled<f32>(len, 0.0f32),
+        v: std.Vec.filled<f32>(len, 0.0f32),
+        steps: std.Vec.filled<u32>(n_rows, 0u32),
+    }
+}
+
+fn sparse_table_zeros(n_rows: u64, dim: u64) -> SparseTable {
+    let len = n_rows * dim
+    SparseTable {
+        n_rows: n_rows,
+        dim: dim,
+        w: std.Vec.filled<f32>(len, 0.0f32),
+        g: std.Vec.filled<f32>(len, 0.0f32),
+        m: std.Vec.filled<f32>(len, 0.0f32),
+        v: std.Vec.filled<f32>(len, 0.0f32),
+        steps: std.Vec.filled<u32>(n_rows, 0u32),
+    }
+}
+
+@overflow(wrap)
+fn hash_ngram2(a: u16, b: u16) -> u64 {
+    let x: u64 = (a.to_u64() * 0x9E37_79B9_7F4A_7C15u64) ^ (b.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+    let y = (x ^ (x >> 30u64)) * 0x94D0_49BB_1331_11EBu64
+    (y ^ (y >> 27u64)) & (NGRAM2_SIZE - 1u64)
+}
+
+@overflow(wrap)
+fn hash_ngram3(a: u16, b: u16, c: u16) -> u64 {
+    let x: u64 = (a.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (b.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (c.to_u64() * 0x94D0_49BB_1331_11EBu64)
+    let y = (x ^ (x >> 30u64)) * 0xD6E8_FEB8_6659_FD93u64
+    (y ^ (y >> 27u64)) & (NGRAM3_SIZE - 1u64)
+}
+
+@overflow(wrap)
+fn hash_ngram4(a: u16, b: u16, c: u16, d: u16) -> u64 {
+    let x: u64 = (a.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (b.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (c.to_u64() * 0x94D0_49BB_1331_11EBu64)
+        ^ (d.to_u64() * 0x517C_C1B7_2722_0A95u64)
+    let y = (x ^ (x >> 30u64)) * 0xD6E8_FEB8_6659_FD93u64
+    (y ^ (y >> 27u64)) & (NGRAM4_SIZE - 1u64)
+}
+
+pub struct LayerWeights {
+    pub rms1: Param,     // [D]
+    pub wq: Param,       // [D, D]
+    pub wk: Param,       // [D, D]
+    pub wv: Param,       // [D, D]
+    pub wo: Param,       // [D, D]
+    pub rel_bias: Param, // [H * total_ctx]
+    pub rms2: Param,     // [D]
+    pub w_gate: Param,   // [D, D_ff]
+    pub w_up: Param,     // [D, D_ff]
+    pub w_down: Param,   // [D_ff, D]
+}
+
+pub struct LayerState {
+    pub x_in: Vec<f32>,      // [T * S * D]
+    pub rms1_inv: Vec<f32>,  // [T * S]
+    pub xn1: Vec<f32>,       // [T * S * D]
+    pub q_rot: Vec<f32>,     // [T * S * D]
+    pub k_cache: Vec<f32>,   // [S * total_ctx * D]
+    pub v_cache: Vec<f32>,   // [S * total_ctx * D]
+    pub attn_w: Vec<f32>,    // [T * S * H * total_ctx]
+    pub attn_out: Vec<f32>,  // [T * S * D]
+    pub x_mid: Vec<f32>,     // [T * S * D]
+    pub rms2_inv: Vec<f32>,  // [T * S]
+    pub xn2: Vec<f32>,       // [T * S * D]
+    pub gate: Vec<f32>,      // [T * S * D_ff]
+    pub up: Vec<f32>,        // [T * S * D_ff]
+    pub ffn_hid: Vec<f32>,   // [T * S * D_ff]
+}
+
+pub struct Transformer {
+    pub cfg: ModelConfig,
+    pub emb1: SparseTable,
+    pub emb2: SparseTable,
+    pub emb3: SparseTable,
+    pub emb4: SparseTable,
+    pub layers: Vec<LayerWeights>,
+    pub rms_f: Param,
+    pub w_head: Param,
+    pub b_head: Param,
+
+    pub states: Vec<LayerState>,
+    pub x_final_in: Vec<f32>,
+    pub rmsf_inv: Vec<f32>,
+    pub x_final_n: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub probs: Vec<f32>,
+
+    pub stream_hist: Vec<u16>,
+    pub seg_i1: Vec<u64>,
+    pub seg_i2: Vec<u64>,
+    pub seg_i3: Vec<u64>,
+    pub seg_i4: Vec<u64>,
+
+    pub rope_inv_freq: Vec<f32>,
+    pub seg_cos: Vec<f32>,
+    pub seg_sin: Vec<f32>,
+
+    pub past_len: u64,
+    pub stream_pos: u64,
+    pub step_count: u64,
+}
+
+pub fn Transformer.new(move cfg: ModelConfig) -> Transformer {
+    let rng = std.rand.seeded(cfg.seed)
+    let d = cfg.d_model
+    let dff = cfg.d_ff
+    let s = cfg.n_streams
+    let t = cfg.seg_len
+    let h = cfg.n_heads
+    let hd = d / h
+    let total_ctx = cfg.mem_len + cfg.seg_len
+    let m_max = t * s
+
+    let std_proj: f32 = 1.0f32 / std.f32.sqrt(d.to_f32())
+    let std_res: f32 = std_proj / std.f32.sqrt((2u64 * cfg.n_layers).to_f32())
+    let std_down: f32 = (1.0f32 / std.f32.sqrt(dff.to_f32())) / std.f32.sqrt((2u64 * cfg.n_layers).to_f32())
+
+    let emb1 = sparse_table_normal(VOCAB_IN, d, 0.1f32, mut rng)
+    let emb2 = sparse_table_zeros(NGRAM2_SIZE, d)
+    let emb3 = sparse_table_zeros(NGRAM3_SIZE, d)
+    let emb4 = sparse_table_zeros(NGRAM4_SIZE, d)
+
+    let layers = std.Vec.with_capacity<LayerWeights>(cfg.n_layers)
+    let states = std.Vec.with_capacity<LayerState>(cfg.n_layers)
+    let l: u64 = 0u64
+    while l < cfg.n_layers {
+        let rb = param_zeros(h * total_ctx)
+        let hi: u64 = 0u64
+        while hi < h {
+            let slope = 0.05f32 * std.f32.pow(2.0f32, hi.to_f32() - 1.0f32)
+            let dist: u64 = 0u64
+            while dist < total_ctx {
+                rb.w[hi * total_ctx + dist] = -slope * dist.to_f32()
+                dist = dist + 1u64
+            }
+            hi = hi + 1u64
+        }
+
+        layers.push(LayerWeights {
+            rms1: param_ones(d),
+            wq: param_normal(d * d, std_proj * 0.7f32, mut rng),
+            wk: param_normal(d * d, std_proj * 0.7f32, mut rng),
+            wv: param_normal(d * d, std_proj * 0.7f32, mut rng),
+            wo: param_normal(d * d, std_res * 0.7f32, mut rng),
+            rel_bias: move rb,
+            rms2: param_ones(d),
+            w_gate: param_normal(d * dff, std_proj * 0.7f32, mut rng),
+            w_up: param_normal(d * dff, std_proj * 0.7f32, mut rng),
+            w_down: param_normal(dff * d, std_down * 0.7f32, mut rng),
+        })
+        states.push(LayerState {
+            x_in: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            rms1_inv: std.Vec.filled<f32>(m_max, 0.0f32),
+            xn1: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            q_rot: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            k_cache: std.Vec.filled<f32>(s * total_ctx * d, 0.0f32),
+            v_cache: std.Vec.filled<f32>(s * total_ctx * d, 0.0f32),
+            attn_w: std.Vec.filled<f32>(m_max * h * total_ctx, 0.0f32),
+            attn_out: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            x_mid: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            rms2_inv: std.Vec.filled<f32>(m_max, 0.0f32),
+            xn2: std.Vec.filled<f32>(m_max * d, 0.0f32),
+            gate: std.Vec.filled<f32>(m_max * dff, 0.0f32),
+            up: std.Vec.filled<f32>(m_max * dff, 0.0f32),
+            ffn_hid: std.Vec.filled<f32>(m_max * dff, 0.0f32),
+        })
+        l = l + 1u64
+    }
+
+    let w_head = param_normal(d * VOCAB_OUT, 0.03f32, mut rng)
+    let b_head = param_zeros(VOCAB_OUT)
+    let rms_f = param_ones(d)
+
+    let half_hd = hd / 2u64
+    let rope_inv_freq = transformer.math.make_rope_inv_freq(hd, 1000.0f32)
+
+    Transformer {
+        cfg: move cfg,
+        emb1: move emb1,
+        emb2: move emb2,
+        emb3: move emb3,
+        emb4: move emb4,
+        layers: move layers,
+        rms_f: move rms_f,
+        w_head: move w_head,
+        b_head: move b_head,
+        states: move states,
+        x_final_in: std.Vec.filled<f32>(m_max * d, 0.0f32),
+        rmsf_inv: std.Vec.filled<f32>(m_max, 0.0f32),
+        x_final_n: std.Vec.filled<f32>(m_max * d, 0.0f32),
+        logits: std.Vec.filled<f32>(m_max * VOCAB_OUT, 0.0f32),
+        probs: std.Vec.filled<f32>(m_max * VOCAB_OUT, 0.0f32),
+        stream_hist: std.Vec.filled<u16>(s * 4u64, BOS_TOK),
+        seg_i1: std.Vec.filled<u64>(m_max, 0u64),
+        seg_i2: std.Vec.filled<u64>(m_max, 0u64),
+        seg_i3: std.Vec.filled<u64>(m_max, 0u64),
+        seg_i4: std.Vec.filled<u64>(m_max, 0u64),
+        rope_inv_freq: move rope_inv_freq,
+        seg_cos: std.Vec.filled<f32>(t * half_hd, 1.0f32),
+        seg_sin: std.Vec.filled<f32>(t * half_hd, 0.0f32),
+        past_len: 0u64,
+        stream_pos: 0u64,
+        step_count: 0u64,
+    }
+}
+
+pub fn Transformer.param_count(m: Transformer) -> u64 {
+    let total = m.emb1.w.len() + m.emb2.w.len() + m.emb3.w.len() + m.emb4.w.len()
+        + m.rms_f.w.len() + m.w_head.w.len() + m.b_head.w.len()
+    let l: u64 = 0u64
+    while l < m.layers.len() {
+        let lw = m.layers[l]
+        total = total + lw.rms1.w.len() + lw.wq.w.len() + lw.wk.w.len() + lw.wv.w.len()
+            + lw.wo.w.len() + lw.rel_bias.w.len()
+            + lw.rms2.w.len() + lw.w_gate.w.len() + lw.w_up.w.len() + lw.w_down.w.len()
+        l = l + 1u64
+    }
+    total
+}
+
+pub fn Transformer.dense_param_count(m: Transformer) -> u64 {
+    let total = m.emb1.w.len() + m.rms_f.w.len() + m.w_head.w.len() + m.b_head.w.len()
+    let l: u64 = 0u64
+    while l < m.layers.len() {
+        let lw = m.layers[l]
+        total = total + lw.rms1.w.len() + lw.wq.w.len() + lw.wk.w.len() + lw.wv.w.len()
+            + lw.wo.w.len() + lw.rel_bias.w.len()
+            + lw.rms2.w.len() + lw.w_gate.w.len() + lw.w_up.w.len() + lw.w_down.w.len()
+        l = l + 1u64
+    }
+    total
+}
+
+// Clear KV cache & stream history (for new epochs or autoregressive generation)
+pub fn Transformer.reset_cache(mut m: Transformer) {
+    m.past_len = 0u64
+    m.stream_pos = 0u64
+    let i: u64 = 0u64
+    while i < m.stream_hist.len() {
+        m.stream_hist[i] = BOS_TOK
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn compute_step_rope(inv_freq: [f32], pos: u64, mut cos_out: [f32], mut sin_out: [f32], t: u64)
+    requires cos_out.len >= (t + 1u64) * inv_freq.len && sin_out.len >= (t + 1u64) * inv_freq.len
+{
+    let half = inv_freq.len
+    let off = t * half
+    let pos_f = pos.to_f32()
+    let i: u64 = 0u64
+    while i < half {
+        let theta = pos_f * inv_freq[i]
+        let sc = std.f32.sin_cos(theta)
+        sin_out[off + i] = sc.0
+        cos_out[off + i] = sc.1
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn layer_forward_step(
+    lw: LayerWeights,
+    mut st: LayerState,
+    x_in_step: [f32],
+    mut x_out_step: [f32],
+    cos_step: [f32],
+    sin_step: [f32],
+    t: u64,
+    s_dim: u64,
+    d: u64,
+    dff: u64,
+    h_dim: u64,
+    total_ctx: u64,
+    past_len: u64,
+) needs { std.tasks.Tasks, std.mem.Arena }
+{
+    let hd = d / h_dim
+    let step_off_d = t * s_dim * d
+    let step_off_s = t * s_dim
+    let step_off_ff = t * s_dim * dff
+    let kv_pos = past_len + t
+    let attn_len = kv_pos + 1u64
+    let scale: f32 = 1.0f32 / std.f32.sqrt(hd.to_f32())
+
+    let _ = std.slice.copy_from(mut st.x_in.slice_mut(step_off_d, step_off_d + s_dim * d), x_in_step)
+
+    transformer.math.rmsnorm_fwd(
+        x_in_step,
+        lw.rms1.w.view_of(),
+        mut st.xn1.slice_mut(step_off_d, step_off_d + s_dim * d),
+        mut st.rms1_inv.slice_mut(step_off_s, step_off_s + s_dim),
+        s_dim,
+        d,
+    )
+
+    let k_tmp = std.slice.new<f32>(s_dim * d, 0.0f32)
+    let v_tmp = std.slice.new<f32>(s_dim * d, 0.0f32)
+    transformer.math.gemm_nn_par(
+        st.xn1.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.wq.w.view_of(),
+        mut st.q_rot.slice_mut(step_off_d, step_off_d + s_dim * d),
+        s_dim, d, d, false,
+    )
+    transformer.math.gemm_nn_par(
+        st.xn1.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.wk.w.view_of(),
+        mut k_tmp,
+        s_dim, d, d, false,
+    )
+    transformer.math.gemm_nn_par(
+        st.xn1.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.wv.w.view_of(),
+        mut v_tmp,
+        s_dim, d, d, false,
+    )
+
+    let q_slice = st.q_rot.slice_mut(step_off_d, step_off_d + s_dim * d)
+    let s: u64 = 0u64
+    while s < s_dim {
+        let h: u64 = 0u64
+        while h < h_dim {
+            let off = s * d + h * hd
+            transformer.math.apply_rope_cached(mut q_slice, off, cos_step, sin_step, false)
+            transformer.math.apply_rope_cached(mut k_tmp, off, cos_step, sin_step, false)
+            h = h + 1u64
+        }
+        let cache_off = (s * total_ctx + kv_pos) * d
+        let _ = std.slice.copy_from(
+            mut st.k_cache.slice_mut(cache_off, cache_off + d),
+            k_tmp[(s * d)..((s + 1u64) * d)],
+        )
+        let _ = std.slice.copy_from(
+            mut st.v_cache.slice_mut(cache_off, cache_off + d),
+            v_tmp[(s * d)..((s + 1u64) * d)],
+        )
+        s = s + 1u64
+    }
+
+    let scores = std.slice.new<f32>(attn_len, 0.0f32)
+    let q_ro = st.q_rot.view_of()
+    let kc = st.k_cache.view_of()
+    let vc = st.v_cache.view_of()
+    let rb = lw.rel_bias.w.view_of()
+    let aw_step_base = t * s_dim * h_dim * total_ctx
+    let hd8 = (hd / 8u64) * 8u64
+
+    let si: u64 = 0u64
+    while si < s_dim {
+        let hi: u64 = 0u64
+        while hi < h_dim {
+            let q_off = step_off_d + si * d + hi * hd
+            let rb_base = hi * total_ctx
+            let max_sc: f32 = -1.0e30f32
+
+            let p: u64 = 0u64
+            while p < attn_len {
+                let k_off = (si * total_ctx + p) * d + hi * hd
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let u: u64 = 0u64
+                while u < hd8 {
+                    let qv = std.simd.f32x8.load_slice(q_ro, q_off + u)
+                    let kv = std.simd.f32x8.load_slice(kc, k_off + u)
+                    acc = std.simd.f32x8.fma(qv, kv, acc)
+                    u = u + 8u64
+                }
+                let dot: f32 = std.simd.f32x8.reduce_add(acc)
+                while u < hd {
+                    dot = std.f32.fma(q_ro[q_off + u], kc[k_off + u], dot)
+                    u = u + 1u64
+                }
+                let dist = kv_pos - p
+                let sc = dot * scale + rb[rb_base + dist]
+                scores[p] = sc
+                if sc > max_sc { max_sc = sc }
+                p = p + 1u64
+            }
+
+            let aw_off = aw_step_base + (si * h_dim + hi) * total_ctx
+            let sum_e: f32 = 0.0f32
+            let p2: u64 = 0u64
+            while p2 < attn_len {
+                let e = std.f32.exp(scores[p2] - max_sc)
+                st.attn_w[aw_off + p2] = e
+                sum_e = sum_e + e
+                p2 = p2 + 1u64
+            }
+            let inv_sum = 1.0f32 / sum_e
+            let p3: u64 = 0u64
+            while p3 < attn_len {
+                st.attn_w[aw_off + p3] = st.attn_w[aw_off + p3] * inv_sum
+                p3 = p3 + 1u64
+            }
+
+            let ao_off = step_off_d + si * d + hi * hd
+            let ao = st.attn_out.slice_mut(ao_off, ao_off + hd)
+            let u0: u64 = 0u64
+            while u0 < hd {
+                ao[u0] = 0.0f32
+                u0 = u0 + 1u64
+            }
+            let p4: u64 = 0u64
+            while p4 < attn_len {
+                let w_p = st.attn_w[aw_off + p4]
+                let v_off = (si * total_ctx + p4) * d + hi * hd
+                let wv = std.simd.f32x8.splat(w_p)
+                let u1: u64 = 0u64
+                while u1 < hd8 {
+                    let cur = std.simd.f32x8.load_slice(ao, u1)
+                    let vv = std.simd.f32x8.load_slice(vc, v_off + u1)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(wv, vv, cur), mut ao, u1)
+                    u1 = u1 + 8u64
+                }
+                while u1 < hd {
+                    ao[u1] = std.f32.fma(w_p, vc[v_off + u1], ao[u1])
+                    u1 = u1 + 1u64
+                }
+                p4 = p4 + 1u64
+            }
+
+            hi = hi + 1u64
+        }
+        si = si + 1u64
+    }
+
+    let _ = std.slice.copy_from(mut st.x_mid.slice_mut(step_off_d, step_off_d + s_dim * d), x_in_step)
+    transformer.math.gemm_nn_par(
+        st.attn_out.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.wo.w.view_of(),
+        mut st.x_mid.slice_mut(step_off_d, step_off_d + s_dim * d),
+        s_dim, d, d, true,
+    )
+
+    transformer.math.rmsnorm_fwd(
+        st.x_mid.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.rms2.w.view_of(),
+        mut st.xn2.slice_mut(step_off_d, step_off_d + s_dim * d),
+        mut st.rms2_inv.slice_mut(step_off_s, step_off_s + s_dim),
+        s_dim,
+        d,
+    )
+
+    transformer.math.gemm_nn_par(
+        st.xn2.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.w_gate.w.view_of(),
+        mut st.gate.slice_mut(step_off_ff, step_off_ff + s_dim * dff),
+        s_dim, d, dff, false,
+    )
+    transformer.math.gemm_nn_par(
+        st.xn2.view_of()[step_off_d..(step_off_d + s_dim * d)],
+        lw.w_up.w.view_of(),
+        mut st.up.slice_mut(step_off_ff, step_off_ff + s_dim * dff),
+        s_dim, d, dff, false,
+    )
+    transformer.math.swiglu_fwd(
+        st.gate.view_of()[step_off_ff..(step_off_ff + s_dim * dff)],
+        st.up.view_of()[step_off_ff..(step_off_ff + s_dim * dff)],
+        mut st.ffn_hid.slice_mut(step_off_ff, step_off_ff + s_dim * dff),
+    )
+
+    let _ = std.slice.copy_from(mut x_out_step, st.x_mid.view_of()[step_off_d..(step_off_d + s_dim * d)])
+    transformer.math.gemm_nn_par(
+        st.ffn_hid.view_of()[step_off_ff..(step_off_ff + s_dim * dff)],
+        lw.w_down.w.view_of(),
+        mut x_out_step,
+        s_dim, dff, d, true,
+    )
+}
+
+pub fn Transformer.forward_step(
+    mut m: Transformer,
+    t: u64,
+    tokens: [u16],
+    mut out_probs: [f32],
+) needs { std.tasks.Tasks }
+    requires tokens.len == m.cfg.n_streams && out_probs.len == m.cfg.n_streams * VOCAB_OUT && t < m.cfg.seg_len
+{
+    let d = m.cfg.d_model
+    let dff = m.cfg.d_ff
+    let s_dim = m.cfg.n_streams
+    let h_dim = m.cfg.n_heads
+    let hd = d / h_dim
+    let half_hd = hd / 2u64
+    let total_ctx = m.cfg.mem_len + m.cfg.seg_len
+    let past_len = m.past_len
+    let pos = m.stream_pos + t
+
+    compute_step_rope(m.rope_inv_freq.view_of(), pos, mut m.seg_cos.view_of_mut(), mut m.seg_sin.view_of_mut(), t)
+
+    provide { std.mem.Arena } {
+        let cur_x = std.slice.new<f32>(s_dim * d, 0.0f32)
+        let next_x = std.slice.new<f32>(s_dim * d, 0.0f32)
+        let d8 = (d / 8u64) * 8u64
+
+        let e1w = m.emb1.w.view_of()
+        let e2w = m.emb2.w.view_of()
+        let e3w = m.emb3.w.view_of()
+        let e4w = m.emb4.w.view_of()
+        let si: u64 = 0u64
+        while si < s_dim {
+            let hb = si * 4u64
+            let h3 = m.stream_hist[hb + 2u64]
+            let h2 = m.stream_hist[hb + 1u64]
+            let h1 = m.stream_hist[hb + 0u64]
+            let h0 = tokens[si]
+            m.stream_hist[hb + 3u64] = h3
+            m.stream_hist[hb + 2u64] = h2
+            m.stream_hist[hb + 1u64] = h1
+            m.stream_hist[hb + 0u64] = h0
+
+            let i1 = h0.to_u64()
+            let i2 = hash_ngram2(h1, h0)
+            let i3 = hash_ngram3(h2, h1, h0)
+            let i4 = hash_ngram4(h3, h2, h1, h0)
+
+            let slot = t * s_dim + si
+            m.seg_i1[slot] = i1
+            m.seg_i2[slot] = i2
+            m.seg_i3[slot] = i3
+            m.seg_i4[slot] = i4
+
+            let o1 = i1 * d
+            let o2 = i2 * d
+            let o3 = i3 * d
+            let o4 = i4 * d
+            let x_off = si * d
+            let j: u64 = 0u64
+            while j < d8 {
+                let v1 = std.simd.f32x8.load_slice(e1w, o1 + j)
+                let v2 = std.simd.f32x8.load_slice(e2w, o2 + j)
+                let v3 = std.simd.f32x8.load_slice(e3w, o3 + j)
+                let v4 = std.simd.f32x8.load_slice(e4w, o4 + j)
+                let sum = std.simd.f32x8.add(std.simd.f32x8.add(v1, v2), std.simd.f32x8.add(v3, v4))
+                std.simd.f32x8.store_slice(sum, mut cur_x, x_off + j)
+                j = j + 8u64
+            }
+            while j < d {
+                cur_x[x_off + j] = e1w[o1 + j] + e2w[o2 + j] + e3w[o3 + j] + e4w[o4 + j]
+                j = j + 1u64
+            }
+            si = si + 1u64
+        }
+
+        let cos_step = m.seg_cos.view_of()[(t * half_hd)..((t + 1u64) * half_hd)]
+        let sin_step = m.seg_sin.view_of()[(t * half_hd)..((t + 1u64) * half_hd)]
+
+        let l: u64 = 0u64
+        while l < m.cfg.n_layers {
+            layer_forward_step(
+                m.layers[l],
+                mut m.states[l],
+                cur_x,
+                mut next_x,
+                cos_step,
+                sin_step,
+                t,
+                s_dim,
+                d,
+                dff,
+                h_dim,
+                total_ctx,
+                past_len,
+            )
+            let _ = std.slice.copy_from(mut cur_x, next_x)
+            l = l + 1u64
+        }
+
+        let step_off_d = t * s_dim * d
+        let step_off_s = t * s_dim
+        let step_off_v = t * s_dim * VOCAB_OUT
+
+        let _ = std.slice.copy_from(mut m.x_final_in.slice_mut(step_off_d, step_off_d + s_dim * d), cur_x)
+        transformer.math.rmsnorm_fwd(
+            cur_x,
+            m.rms_f.w.view_of(),
+            mut m.x_final_n.slice_mut(step_off_d, step_off_d + s_dim * d),
+            mut m.rmsf_inv.slice_mut(step_off_s, step_off_s + s_dim),
+            s_dim,
+            d,
+        )
+
+        transformer.math.gemm_nn_par(
+            m.x_final_n.view_of()[step_off_d..(step_off_d + s_dim * d)],
+            m.w_head.w.view_of(),
+            mut m.logits.slice_mut(step_off_v, step_off_v + s_dim * VOCAB_OUT),
+            s_dim, d, VOCAB_OUT, false,
+        )
+
+        let si2: u64 = 0u64
+        while si2 < s_dim {
+            let loff = step_off_v + si2 * VOCAB_OUT
+            let v: u64 = 0u64
+            while v < VOCAB_OUT {
+                m.logits[loff + v] = m.logits[loff + v] + m.b_head.w[v]
+                v = v + 1u64
+            }
+            transformer.math.softmax_row(
+                m.logits.view_of(),
+                loff,
+                mut m.probs.slice_mut(loff, loff + VOCAB_OUT),
+                VOCAB_OUT,
+            )
+            let _ = std.slice.copy_from(
+                mut out_probs[(si2 * VOCAB_OUT)..((si2 + 1u64) * VOCAB_OUT)],
+                m.probs.view_of()[loff..(loff + VOCAB_OUT)],
+            )
+            si2 = si2 + 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+fn layer_backward_segment(
+    mut lw: LayerWeights,
+    st: LayerState,
+    dy: [f32],
+    mut dx_out: [f32],
+    seg_cos: [f32],
+    seg_sin: [f32],
+    t_steps: u64,
+    s_dim: u64,
+    d: u64,
+    dff: u64,
+    h_dim: u64,
+    total_ctx: u64,
+    past_len: u64,
+) needs { std.tasks.Tasks, std.mem.Arena }
+{
+    let m_tot = t_steps * s_dim
+    let hd = d / h_dim
+    let half_hd = hd / 2u64
+    let hd8 = (hd / 8u64) * 8u64
+    let scale: f32 = 1.0f32 / std.f32.sqrt(hd.to_f32())
+
+    let dx_mid = std.slice.new<f32>(m_tot * d, 0.0f32)
+    let _ = std.slice.copy_from(mut dx_mid, dy[0u64..(m_tot * d)])
+
+    transformer.math.gemm_tn_par(
+        st.ffn_hid.view_of()[0u64..(m_tot * dff)],
+        dy[0u64..(m_tot * d)],
+        mut lw.w_down.g.view_of_mut(),
+        dff, m_tot, d, true,
+    )
+    let dffn_hid = std.slice.new<f32>(m_tot * dff, 0.0f32)
+    transformer.math.gemm_nt_par(dy[0u64..(m_tot * d)], lw.w_down.w.view_of(), mut dffn_hid, m_tot, d, dff, false)
+
+    let dgate = std.slice.new<f32>(m_tot * dff, 0.0f32)
+    let dup = std.slice.new<f32>(m_tot * dff, 0.0f32)
+    transformer.math.swiglu_bwd(
+        dffn_hid,
+        st.gate.view_of()[0u64..(m_tot * dff)],
+        st.up.view_of()[0u64..(m_tot * dff)],
+        mut dgate,
+        mut dup,
+    )
+
+    transformer.math.gemm_tn_par(st.xn2.view_of()[0u64..(m_tot * d)], dgate, mut lw.w_gate.g.view_of_mut(), d, m_tot, dff, true)
+    transformer.math.gemm_tn_par(st.xn2.view_of()[0u64..(m_tot * d)], dup, mut lw.w_up.g.view_of_mut(), d, m_tot, dff, true)
+
+    let dxn2 = std.slice.new<f32>(m_tot * d, 0.0f32)
+    transformer.math.gemm_nt_par(dgate, lw.w_gate.w.view_of(), mut dxn2, m_tot, dff, d, false)
+    transformer.math.gemm_nt_par(dup, lw.w_up.w.view_of(), mut dxn2, m_tot, dff, d, true)
+
+    transformer.math.rmsnorm_bwd(
+        dxn2,
+        st.x_mid.view_of()[0u64..(m_tot * d)],
+        lw.rms2.w.view_of(),
+        st.rms2_inv.view_of()[0u64..m_tot],
+        mut dx_mid,
+        mut lw.rms2.g.view_of_mut(),
+        m_tot,
+        d,
+    )
+
+    let _ = std.slice.copy_from(mut dx_out[0u64..(m_tot * d)], dx_mid)
+
+    transformer.math.gemm_tn_par(st.attn_out.view_of()[0u64..(m_tot * d)], dx_mid, mut lw.wo.g.view_of_mut(), d, m_tot, d, true)
+    let dattn_out = std.slice.new<f32>(m_tot * d, 0.0f32)
+    transformer.math.gemm_nt_par(dx_mid, lw.wo.w.view_of(), mut dattn_out, m_tot, d, d, false)
+
+    let dq = std.slice.new<f32>(m_tot * d, 0.0f32)
+    let dk = std.slice.new<f32>(m_tot * d, 0.0f32)
+    let dv = std.slice.new<f32>(m_tot * d, 0.0f32)
+
+    let q_ro = st.q_rot.view_of()
+    let kc = st.k_cache.view_of()
+    let vc = st.v_cache.view_of()
+    let aw = st.attn_w.view_of()
+    let dp_buf = std.slice.new<f32>(total_ctx, 0.0f32)
+
+    let t: u64 = 0u64
+    while t < t_steps {
+        let kv_pos = past_len + t
+        let attn_len = kv_pos + 1u64
+        let step_off_d = t * s_dim * d
+        let aw_step_base = t * s_dim * h_dim * total_ctx
+
+        let si: u64 = 0u64
+        while si < s_dim {
+            let hi: u64 = 0u64
+            while hi < h_dim {
+                let da_off = step_off_d + si * d + hi * hd
+                let aw_off = aw_step_base + (si * h_dim + hi) * total_ctx
+                let rb_base = hi * total_ctx
+
+                let sum_wdp: f32 = 0.0f32
+                let p: u64 = 0u64
+                while p < attn_len {
+                    let v_off = (si * total_ctx + p) * d + hi * hd
+                    let acc = std.simd.f32x8.splat(0.0f32)
+                    let u: u64 = 0u64
+                    while u < hd8 {
+                        let dav = std.simd.f32x8.load_slice(dattn_out, da_off + u)
+                        let vv = std.simd.f32x8.load_slice(vc, v_off + u)
+                        acc = std.simd.f32x8.fma(dav, vv, acc)
+                        u = u + 8u64
+                    }
+                    let dp_val = std.simd.f32x8.reduce_add(acc)
+                    while u < hd {
+                        dp_val = std.f32.fma(dattn_out[da_off + u], vc[v_off + u], dp_val)
+                        u = u + 1u64
+                    }
+                    dp_buf[p] = dp_val
+                    let wp = aw[aw_off + p]
+                    sum_wdp = std.f32.fma(wp, dp_val, sum_wdp)
+
+                    if p >= past_len {
+                        let tp = p - past_len
+                        let dv_off = (tp * s_dim + si) * d + hi * hd
+                        let wv = std.simd.f32x8.splat(wp)
+                        let u2: u64 = 0u64
+                        while u2 < hd8 {
+                            let cur = std.simd.f32x8.load_slice(dv, dv_off + u2)
+                            let dav = std.simd.f32x8.load_slice(dattn_out, da_off + u2)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(wv, dav, cur), mut dv, dv_off + u2)
+                            u2 = u2 + 8u64
+                        }
+                        while u2 < hd {
+                            dv[dv_off + u2] = std.f32.fma(wp, dattn_out[da_off + u2], dv[dv_off + u2])
+                            u2 = u2 + 1u64
+                        }
+                    }
+                    p = p + 1u64
+                }
+
+                let q_off = da_off
+                let p2: u64 = 0u64
+                while p2 < attn_len {
+                    let ds_raw = aw[aw_off + p2] * (dp_buf[p2] - sum_wdp)
+                    let dist = kv_pos - p2
+                    lw.rel_bias.g[rb_base + dist] = lw.rel_bias.g[rb_base + dist] + ds_raw
+
+                    let ds = ds_raw * scale
+                    let dsv = std.simd.f32x8.splat(ds)
+                    let k_off = (si * total_ctx + p2) * d + hi * hd
+
+                    let u3: u64 = 0u64
+                    while u3 < hd8 {
+                        let curq = std.simd.f32x8.load_slice(dq, q_off + u3)
+                        let kv = std.simd.f32x8.load_slice(kc, k_off + u3)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(dsv, kv, curq), mut dq, q_off + u3)
+                        u3 = u3 + 8u64
+                    }
+                    while u3 < hd {
+                        dq[q_off + u3] = std.f32.fma(ds, kc[k_off + u3], dq[q_off + u3])
+                        u3 = u3 + 1u64
+                    }
+
+                    if p2 >= past_len {
+                        let tp = p2 - past_len
+                        let dk_off = (tp * s_dim + si) * d + hi * hd
+                        let u4: u64 = 0u64
+                        while u4 < hd8 {
+                            let curk = std.simd.f32x8.load_slice(dk, dk_off + u4)
+                            let qv = std.simd.f32x8.load_slice(q_ro, q_off + u4)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.fma(dsv, qv, curk), mut dk, dk_off + u4)
+                            u4 = u4 + 8u64
+                        }
+                        while u4 < hd {
+                            dk[dk_off + u4] = std.f32.fma(ds, q_ro[q_off + u4], dk[dk_off + u4])
+                            u4 = u4 + 1u64
+                        }
+                    }
+                    p2 = p2 + 1u64
+                }
+
+                hi = hi + 1u64
+            }
+            si = si + 1u64
+        }
+        t = t + 1u64
+    }
+
+    let t2: u64 = 0u64
+    while t2 < t_steps {
+        let cos_s = seg_cos[(t2 * half_hd)..((t2 + 1u64) * half_hd)]
+        let sin_s = seg_sin[(t2 * half_hd)..((t2 + 1u64) * half_hd)]
+        let si: u64 = 0u64
+        while si < s_dim {
+            let hi: u64 = 0u64
+            while hi < h_dim {
+                let off = (t2 * s_dim + si) * d + hi * hd
+                transformer.math.apply_rope_cached(mut dq, off, cos_s, sin_s, true)
+                transformer.math.apply_rope_cached(mut dk, off, cos_s, sin_s, true)
+                hi = hi + 1u64
+            }
+            si = si + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+
+    let xn1_act = st.xn1.view_of()[0u64..(m_tot * d)]
+    transformer.math.gemm_tn_par(xn1_act, dq, mut lw.wq.g.view_of_mut(), d, m_tot, d, true)
+    transformer.math.gemm_tn_par(xn1_act, dk, mut lw.wk.g.view_of_mut(), d, m_tot, d, true)
+    transformer.math.gemm_tn_par(xn1_act, dv, mut lw.wv.g.view_of_mut(), d, m_tot, d, true)
+
+    let dxn1 = std.slice.new<f32>(m_tot * d, 0.0f32)
+    transformer.math.gemm_nt_par(dq, lw.wq.w.view_of(), mut dxn1, m_tot, d, d, false)
+    transformer.math.gemm_nt_par(dk, lw.wk.w.view_of(), mut dxn1, m_tot, d, d, true)
+    transformer.math.gemm_nt_par(dv, lw.wv.w.view_of(), mut dxn1, m_tot, d, d, true)
+
+    transformer.math.rmsnorm_bwd(
+        dxn1,
+        st.x_in.view_of()[0u64..(m_tot * d)],
+        lw.rms1.w.view_of(),
+        st.rms1_inv.view_of()[0u64..m_tot],
+        mut dx_out,
+        mut lw.rms1.g.view_of_mut(),
+        m_tot,
+        d,
+    )
+}
+
+@overflow(wrap)
+fn scatter_row_grad(mut tbl: SparseTable, row: u64, dvec: [f32], d_off: u64) {
+    let d = tbl.dim
+    let e_off = row * d
+    let j: u64 = 0u64
+    while j < d {
+        tbl.g[e_off + j] = tbl.g[e_off + j] + dvec[d_off + j]
+        j = j + 1u64
+    }
+}
+
+pub fn Transformer.backward_only(
+    mut m: Transformer,
+    targets: [u8],
+    t_steps: u64,
+) -> f32 needs { std.tasks.Tasks }
+    requires t_steps >= 1u64 && t_steps <= m.cfg.seg_len && targets.len >= t_steps * m.cfg.n_streams
+{
+    let d = m.cfg.d_model
+    let dff = m.cfg.d_ff
+    let s_dim = m.cfg.n_streams
+    let h_dim = m.cfg.n_heads
+    let total_ctx = m.cfg.mem_len + m.cfg.seg_len
+    let past_len = m.past_len
+    let m_tot = t_steps * s_dim
+    let inv_m: f32 = 1.0f32 / m_tot.to_f32()
+    let total_loss: f32 = 0.0f32
+
+    provide { std.mem.Arena } {
+        let dlogits = std.slice.new<f32>(m_tot * VOCAB_OUT, 0.0f32)
+        let r: u64 = 0u64
+        while r < m_tot {
+            let off = r * VOCAB_OUT
+            let tgt = targets[r].to_u64()
+            let p_tgt = m.probs[off + tgt]
+            let safe_p = if p_tgt < 1.0e-12f32 { 1.0e-12f32 } else { p_tgt }
+            total_loss = total_loss - std.f32.ln(safe_p)
+
+            let v: u64 = 0u64
+            while v < VOCAB_OUT {
+                let pr = m.probs[off + v]
+                let dl = if v == tgt { (pr - 1.0f32) * inv_m } else { pr * inv_m }
+                dlogits[off + v] = dl
+                m.b_head.g[v] = m.b_head.g[v] + dl
+                v = v + 1u64
+            }
+            r = r + 1u64
+        }
+
+        transformer.math.gemm_tn_par(
+            m.x_final_n.view_of()[0u64..(m_tot * d)],
+            dlogits,
+            mut m.w_head.g.view_of_mut(),
+            d, m_tot, VOCAB_OUT, true,
+        )
+        let dx_fn = std.slice.new<f32>(m_tot * d, 0.0f32)
+        transformer.math.gemm_nt_par(dlogits, m.w_head.w.view_of(), mut dx_fn, m_tot, VOCAB_OUT, d, false)
+
+        let dcur = std.slice.new<f32>(m_tot * d, 0.0f32)
+        let dprev = std.slice.new<f32>(m_tot * d, 0.0f32)
+        transformer.math.rmsnorm_bwd(
+            dx_fn,
+            m.x_final_in.view_of()[0u64..(m_tot * d)],
+            m.rms_f.w.view_of(),
+            m.rmsf_inv.view_of()[0u64..m_tot],
+            mut dcur,
+            mut m.rms_f.g.view_of_mut(),
+            m_tot,
+            d,
+        )
+
+        let rem = m.cfg.n_layers
+        while rem > 0u64 {
+            let l = rem - 1u64
+            layer_backward_segment(
+                mut m.layers[l],
+                m.states[l],
+                dcur,
+                mut dprev,
+                m.seg_cos.view_of(),
+                m.seg_sin.view_of(),
+                t_steps,
+                s_dim,
+                d,
+                dff,
+                h_dim,
+                total_ctx,
+                past_len,
+            )
+            let _ = std.slice.copy_from(mut dcur, dprev)
+            rem = rem - 1u64
+        }
+
+        let r2: u64 = 0u64
+        while r2 < m_tot {
+            let d_off = r2 * d
+            scatter_row_grad(mut m.emb1, m.seg_i1[r2], dcur, d_off)
+            scatter_row_grad(mut m.emb2, m.seg_i2[r2], dcur, d_off)
+            scatter_row_grad(mut m.emb3, m.seg_i3[r2], dcur, d_off)
+            scatter_row_grad(mut m.emb4, m.seg_i4[r2], dcur, d_off)
+            r2 = r2 + 1u64
+        }
+    }
+
+    total_loss * inv_m
+}
+
+fn current_lr(cfg: ModelConfig, step: u64) -> f32 {
+    if step <= cfg.warmup_steps && cfg.warmup_steps > 0u64 {
+        return cfg.lr_peak * (step.to_f32() / cfg.warmup_steps.to_f32())
+    }
+    let after = step - cfg.warmup_steps
+    if cfg.decay_steps == 0u64 {
+        return cfg.lr_peak
+    }
+    let ratio = after.to_f32() / cfg.decay_steps.to_f32()
+    let decayed = cfg.lr_peak / std.f32.sqrt(1.0f32 + ratio)
+    if decayed < cfg.lr_min { cfg.lr_min } else { decayed }
+}
+
+fn param_grad_sq(p: Param) -> f32 {
+    transformer.math.grad_norm_sq(p.g.view_of())
+}
+
+fn sparse_grad_sq(tbl: SparseTable, indices: [u64], count: u64) -> f32 {
+    let d = tbl.dim
+    let acc: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < count {
+        let row = indices[i]
+        let dup = false
+        let prev: u64 = 0u64
+        while prev < i {
+            if indices[prev] == row { dup = true; break }
+            prev = prev + 1u64
+        }
+        if !dup {
+            let off = row * d
+            acc = acc + transformer.math.grad_norm_sq(tbl.g.view_of()[off..(off + d)])
+        }
+        i = i + 1u64
+    }
+    acc
+}
+
+fn sparse_adamw(
+    mut tbl: SparseTable,
+    indices: [u64],
+    count: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    wd: f32,
+    grad_scale: f32,
+) {
+    let d = tbl.dim
+    let i: u64 = 0u64
+    while i < count {
+        let row = indices[i]
+        let dup = false
+        let prev: u64 = 0u64
+        while prev < i {
+            if indices[prev] == row { dup = true; break }
+            prev = prev + 1u64
+        }
+        if !dup {
+            let st_n = tbl.steps[row] + 1u32
+            tbl.steps[row] = st_n
+            let st_f = st_n.to_f32()
+            let bc1_inv: f32 = 1.0f32 / (1.0f32 - std.f32.pow(beta1, st_f))
+            let bc2_inv: f32 = 1.0f32 / (1.0f32 - std.f32.pow(beta2, st_f))
+            let off = row * d
+            transformer.math.adamw_update(
+                mut tbl.w.slice_mut(off, off + d),
+                mut tbl.g.slice_mut(off, off + d),
+                mut tbl.m.slice_mut(off, off + d),
+                mut tbl.v.slice_mut(off, off + d),
+                lr, beta1, beta2, bc1_inv, bc2_inv, eps, wd, grad_scale,
+            )
+        }
+        i = i + 1u64
+    }
+}
+
+fn param_adamw(
+    mut p: Param,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    bc1_inv: f32,
+    bc2_inv: f32,
+    eps: f32,
+    wd: f32,
+    grad_scale: f32,
+) {
+    transformer.math.adamw_update(
+        mut p.w.view_of_mut(),
+        mut p.g.view_of_mut(),
+        mut p.m.view_of_mut(),
+        mut p.v.view_of_mut(),
+        lr, beta1, beta2, bc1_inv, bc2_inv, eps, wd, grad_scale,
+    )
+}
+
+pub fn Transformer.slide_kv_cache(mut m: Transformer, t_steps: u64) {
+    let mem_len = m.cfg.mem_len
+    let total_ctx = mem_len + m.cfg.seg_len
+    let d = m.cfg.d_model
+    let s_dim = m.cfg.n_streams
+    let cur_total = m.past_len + t_steps
+
+    if mem_len == 0u64 {
+        m.past_len = 0u64
+        m.stream_pos = m.stream_pos + t_steps
+        return
+    }
+
+    if cur_total <= mem_len {
+        m.past_len = cur_total
+        m.stream_pos = m.stream_pos + t_steps
+        return
+    }
+
+    let shift = cur_total - mem_len
+    let keep = mem_len
+    let keep_elems = keep * d
+
+    let l: u64 = 0u64
+    while l < m.cfg.n_layers {
+        let si: u64 = 0u64
+        while si < s_dim {
+            let base = si * total_ctx * d
+            let src = base + shift * d
+            m.states[l].k_cache.copy_within(base, src, keep_elems)
+            m.states[l].v_cache.copy_within(base, src, keep_elems)
+            si = si + 1u64
+        }
+        l = l + 1u64
+    }
+
+    m.past_len = keep
+    m.stream_pos = m.stream_pos + t_steps
+}
+
+pub fn Transformer.backward_and_step(
+    mut m: Transformer,
+    targets: [u8],
+    t_steps: u64,
+) -> f32 needs { std.tasks.Tasks }
+    requires t_steps >= 1u64 && t_steps <= m.cfg.seg_len && targets.len >= t_steps * m.cfg.n_streams
+{
+    let loss = m.backward_only(targets, t_steps)
+    m.step_count = m.step_count + 1u64
+    let step = m.step_count
+    let m_tot = t_steps * m.cfg.n_streams
+
+    let norm_sq: f32 =
+        sparse_grad_sq(m.emb1, m.seg_i1.view_of(), m_tot)
+        + sparse_grad_sq(m.emb2, m.seg_i2.view_of(), m_tot)
+        + sparse_grad_sq(m.emb3, m.seg_i3.view_of(), m_tot)
+        + sparse_grad_sq(m.emb4, m.seg_i4.view_of(), m_tot)
+        + param_grad_sq(m.rms_f)
+        + param_grad_sq(m.w_head)
+        + param_grad_sq(m.b_head)
+    let l: u64 = 0u64
+    while l < m.cfg.n_layers {
+        norm_sq = norm_sq
+            + param_grad_sq(m.layers[l].rms1)
+            + param_grad_sq(m.layers[l].wq)
+            + param_grad_sq(m.layers[l].wk)
+            + param_grad_sq(m.layers[l].wv)
+            + param_grad_sq(m.layers[l].wo)
+            + param_grad_sq(m.layers[l].rel_bias)
+            + param_grad_sq(m.layers[l].rms2)
+            + param_grad_sq(m.layers[l].w_gate)
+            + param_grad_sq(m.layers[l].w_up)
+            + param_grad_sq(m.layers[l].w_down)
+        l = l + 1u64
+    }
+    let norm = std.f32.sqrt(norm_sq)
+    let grad_scale: f32 = if !std.f32.is_finite(norm) {
+        0.0f32
+    } else if norm > m.cfg.grad_clip {
+        m.cfg.grad_clip / norm
+    } else {
+        1.0f32
+    }
+
+    let lr = current_lr(m.cfg, step)
+    let step_f = step.to_f32()
+    let b1 = m.cfg.beta1
+    let b2 = m.cfg.beta2
+    let eps = m.cfg.eps
+    let wd = m.cfg.wd
+    let n_layers = m.cfg.n_layers
+    let bc1_inv: f32 = 1.0f32 / (1.0f32 - std.f32.pow(b1, step_f))
+    let bc2_inv: f32 = 1.0f32 / (1.0f32 - std.f32.pow(b2, step_f))
+
+    let emb_lr = lr * 2.5f32
+    sparse_adamw(mut m.emb1, m.seg_i1.view_of(), m_tot, emb_lr, b1, b2, eps, 0.0f32, grad_scale)
+    sparse_adamw(mut m.emb2, m.seg_i2.view_of(), m_tot, emb_lr, b1, b2, eps, 0.0f32, grad_scale)
+    sparse_adamw(mut m.emb3, m.seg_i3.view_of(), m_tot, emb_lr, b1, b2, eps, 0.0f32, grad_scale)
+    sparse_adamw(mut m.emb4, m.seg_i4.view_of(), m_tot, emb_lr, b1, b2, eps, 0.0f32, grad_scale)
+
+    param_adamw(mut m.rms_f, lr, b1, b2, bc1_inv, bc2_inv, eps, 0.0f32, grad_scale)
+    param_adamw(mut m.w_head, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+    param_adamw(mut m.b_head, lr * 2.0f32, b1, b2, bc1_inv, bc2_inv, eps, 0.0f32, grad_scale)
+
+    let l2: u64 = 0u64
+    while l2 < n_layers {
+        param_adamw(mut m.layers[l2].rms1, lr, b1, b2, bc1_inv, bc2_inv, eps, 0.0f32, grad_scale)
+        param_adamw(mut m.layers[l2].wq, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].wk, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].wv, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].wo, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].rel_bias, lr * 2.0f32, b1, b2, bc1_inv, bc2_inv, eps, 0.0f32, grad_scale)
+        param_adamw(mut m.layers[l2].rms2, lr, b1, b2, bc1_inv, bc2_inv, eps, 0.0f32, grad_scale)
+        param_adamw(mut m.layers[l2].w_gate, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].w_up, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        param_adamw(mut m.layers[l2].w_down, lr, b1, b2, bc1_inv, bc2_inv, eps, wd, grad_scale)
+        l2 = l2 + 1u64
+    }
+
+    m.slide_kv_cache(t_steps)
+    loss
+}
+
+// Sample a byte from logits with temperature scaling
+fn sample_byte(logits: [f32], temp: f32, mut rng: std.rand.Rng) -> u8
+    requires logits.len == VOCAB_OUT
+{
+    if temp <= 0.01f32 {
+        let best: u64 = 0u64
+        let best_v = logits[0u64]
+        let i: u64 = 1u64
+        while i < VOCAB_OUT {
+            if logits[i] > best_v { best_v = logits[i]; best = i }
+            i = i + 1u64
+        }
+        return best.to_u8()
+    }
+    let inv_t = 1.0f32 / temp
+    let scaled = std.Vec.filled<f32>(VOCAB_OUT, 0.0f32)
+    let probs = std.Vec.filled<f32>(VOCAB_OUT, 0.0f32)
+    let i: u64 = 0u64
+    while i < VOCAB_OUT {
+        scaled[i] = logits[i] * inv_t
+        i = i + 1u64
+    }
+    transformer.math.softmax_row(scaled.view_of(), 0u64, mut probs.view_of_mut(), VOCAB_OUT)
+
+    let u = rng.unit_f32()
+    let cdf: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < VOCAB_OUT {
+        cdf = cdf + probs[j]
+        if u <= cdf { return j.to_u8() }
+        j = j + 1u64
+    }
+    255u8
+}
+
+// Autoregressive generation from a byte prompt using the Transformer's sliding KV cache.
+pub fn Transformer.generate_bytes(
+    mut m: Transformer,
+    prompt: [u8],
+    n_bytes: u64,
+    temp: f32,
+    seed: u64,
+) -> Vec<u8> needs { std.tasks.Tasks }
+{
+    m.reset_cache()
+    let s_dim = m.cfg.n_streams
+    let seg_len = m.cfg.seg_len
+    let tok_buf = std.Vec.filled<u16>(s_dim, BOS_TOK)
+    let probs_buf = std.Vec.filled<f32>(s_dim * VOCAB_OUT, 0.0f32)
+    let rng = std.rand.seeded(seed)
+    let out = std.Vec.with_capacity<u8>(prompt.len + n_bytes)
+
+    let t: u64 = 0u64
+    // Step 0: BOS
+    m.forward_step(t, tok_buf.view_of(), mut probs_buf.view_of_mut())
+    t = t + 1u64
+    if t == seg_len {
+        m.slide_kv_cache(t)
+        t = 0u64
+    }
+
+    // Feed prompt bytes
+    let pi: u64 = 0u64
+    while pi < prompt.len {
+        let b = prompt[pi]
+        out.push(b)
+        let s: u64 = 0u64
+        while s < s_dim { tok_buf[s] = b.to_u16(); s = s + 1u64 }
+        m.forward_step(t, tok_buf.view_of(), mut probs_buf.view_of_mut())
+        t = t + 1u64
+        if t == seg_len {
+            m.slide_kv_cache(t)
+            t = 0u64
+        }
+        pi = pi + 1u64
+    }
+
+    // Generate n_bytes autoregressively from stream 0's logits
+    let last_t = if t == 0u64 { seg_len - 1u64 } else { t - 1u64 }
+    let gi: u64 = 0u64
+    while gi < n_bytes {
+        let loff = last_t * s_dim * VOCAB_OUT
+        let next_b = sample_byte(m.logits.view_of()[loff..(loff + VOCAB_OUT)], temp, mut rng)
+        out.push(next_b)
+        let s: u64 = 0u64
+        while s < s_dim { tok_buf[s] = next_b.to_u16(); s = s + 1u64 }
+        m.forward_step(t, tok_buf.view_of(), mut probs_buf.view_of_mut())
+        last_t = t
+        t = t + 1u64
+        if t == seg_len {
+            m.slide_kv_cache(t)
+            t = 0u64
+        }
+        gi = gi + 1u64
+    }
+
+    out
+}
+
+priv fn eval_loss_on_segment(
+    mut m: Transformer,
+    saved_hist: [u16],
+    seg_in: [u16],
+    seg_tgt: [u8],
+    t_steps: u64,
+) -> f32 needs { std.tasks.Tasks }
+{
+    let _ = std.slice.copy_from(mut m.stream_hist.view_of_mut(), saved_hist)
+    let s_dim = m.cfg.n_streams
+    let out_p = std.Vec.filled<f32>(s_dim * VOCAB_OUT, 0.0f32)
+    let loss: f32 = 0.0f32
+    let t: u64 = 0u64
+    while t < t_steps {
+        m.forward_step(t, seg_in[(t * s_dim)..((t + 1u64) * s_dim)], mut out_p.view_of_mut())
+        let si: u64 = 0u64
+        while si < s_dim {
+            let tgt = seg_tgt[t * s_dim + si].to_u64()
+            let p = out_p[si * VOCAB_OUT + tgt]
+            loss = loss - std.f32.ln(p)
+            si = si + 1u64
+        }
+        t = t + 1u64
+    }
+    loss / (t_steps * s_dim).to_f32()
+}
+
+priv fn check_grad_close(ana: f32, num: f32) {
+    let diff = std.f32.abs(ana - num)
+    let denom = std.f32.max(std.f32.abs(ana) + std.f32.abs(num), 1.0e-5f32)
+    let rel = diff / denom
+    assert diff < 1.0e-4f32 || rel < 2.0e-2f32
+}
+
+test "transformer finite-difference gradient check" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cfg = ModelConfig {
+            d_model: 16u64,
+            n_heads: 2u64,
+            d_ff: 32u64,
+            n_layers: 2u64,
+            mem_len: 4u64,
+            seg_len: 3u64,
+            n_streams: 2u64,
+            lr_peak: 1.0e-3f32,
+            lr_min: 1.0e-4f32,
+            warmup_steps: 5u64,
+            decay_steps: 100u64,
+            beta1: 0.0f32,
+            beta2: 0.99f32,
+            eps: 1.0e-8f32,
+            wd: 0.01f32,
+            grad_clip: 1.0f32,
+            seed: 777u64,
+        }
+        let m = Transformer.new(move cfg)
+        for i in 0u64..m.w_head.w.len() { m.w_head.w[i] = m.w_head.w[i] * 5.0f32 }
+
+        let warm_in: Vec<u16> = [BOS_TOK, BOS_TOK, 65u16, 66u16, 67u16, 68u16]
+        let out_p = std.Vec.filled<f32>(m.cfg.n_streams * VOCAB_OUT, 0.0f32)
+        for t in 0u64..3u64 {
+            m.forward_step(t, warm_in.view_of()[(t * 2u64)..((t + 1u64) * 2u64)], mut out_p.view_of_mut())
+        }
+        m.slide_kv_cache(3u64)
+        assert m.past_len == 3u64
+
+        let saved_hist = m.stream_hist.clone()
+        let seg_in: Vec<u16> = [69u16, 70u16, 71u16, 72u16, 73u16, 74u16]
+        let seg_tgt: Vec<u8> = [71u8, 72u8, 73u8, 74u8, 75u8, 76u8]
+        for t in 0u64..3u64 {
+            m.forward_step(t, seg_in.view_of()[(t * 2u64)..((t + 1u64) * 2u64)], mut out_p.view_of_mut())
+        }
+        let _ = m.backward_only(seg_tgt.view_of(), 3u64)
+
+        let eps: f32 = 1.0e-3f32
+
+        let ana_bh = m.b_head.g[71u64]
+        let orig = m.b_head.w[71u64]
+        m.b_head.w[71u64] = orig + eps
+        let lp = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.b_head.w[71u64] = orig - eps
+        let lm = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.b_head.w[71u64] = orig
+        check_grad_close(ana_bh, (lp - lm) / (2.0f32 * eps))
+
+        let rb_idx = 1u64 * 7u64 + 2u64
+        let ana_rb = m.layers[0u64].rel_bias.g[rb_idx]
+        let orb = m.layers[0u64].rel_bias.w[rb_idx]
+        m.layers[0u64].rel_bias.w[rb_idx] = orb + eps
+        let lprb = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].rel_bias.w[rb_idx] = orb - eps
+        let lmrb = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].rel_bias.w[rb_idx] = orb
+        check_grad_close(ana_rb, (lprb - lmrb) / (2.0f32 * eps))
+
+        let idx_q = 4u64 * 16u64 + 7u64
+        let ana_q = m.layers[0u64].wq.g[idx_q]
+        let oq = m.layers[0u64].wq.w[idx_q]
+        m.layers[0u64].wq.w[idx_q] = oq + eps
+        let lpq = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].wq.w[idx_q] = oq - eps
+        let lmq = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].wq.w[idx_q] = oq
+        check_grad_close(ana_q, (lpq - lmq) / (2.0f32 * eps))
+
+        let ana_k = m.layers[0u64].wk.g[idx_q]
+        let ok = m.layers[0u64].wk.w[idx_q]
+        m.layers[0u64].wk.w[idx_q] = ok + eps
+        let lpk = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].wk.w[idx_q] = ok - eps
+        let lmk = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.layers[0u64].wk.w[idx_q] = ok
+        check_grad_close(ana_k, (lpk - lmk) / (2.0f32 * eps))
+
+        let idx_e1 = m.seg_i1[0u64] * 16u64 + 4u64
+        let ana_e1 = m.emb1.g[idx_e1]
+        let oe1 = m.emb1.w[idx_e1]
+        m.emb1.w[idx_e1] = oe1 + eps
+        let lpe1 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb1.w[idx_e1] = oe1 - eps
+        let lme1 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb1.w[idx_e1] = oe1
+        check_grad_close(ana_e1, (lpe1 - lme1) / (2.0f32 * eps))
+
+        let idx_e3 = m.seg_i3[2u64] * 16u64 + 7u64
+        let ana_e3 = m.emb3.g[idx_e3]
+        let oe3 = m.emb3.w[idx_e3]
+        m.emb3.w[idx_e3] = oe3 + eps
+        let lpe3 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb3.w[idx_e3] = oe3 - eps
+        let lme3 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb3.w[idx_e3] = oe3
+        check_grad_close(ana_e3, (lpe3 - lme3) / (2.0f32 * eps))
+
+        let idx_e4 = m.seg_i4[4u64] * 16u64 + 11u64
+        let ana_e4 = m.emb4.g[idx_e4]
+        let oe4 = m.emb4.w[idx_e4]
+        m.emb4.w[idx_e4] = oe4 + eps
+        let lpe4 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb4.w[idx_e4] = oe4 - eps
+        let lme4 = eval_loss_on_segment(mut m, saved_hist.view_of(), seg_in.view_of(), seg_tgt.view_of(), 3u64)
+        m.emb4.w[idx_e4] = oe4
+        check_grad_close(ana_e4, (lpe4 - lme4) / (2.0f32 * eps))
+    }
+}
